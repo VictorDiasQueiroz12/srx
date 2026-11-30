@@ -8,6 +8,7 @@
 )]
 use std::fs;
 use std::io::Write as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::process::{Command, Stdio};
 
 fn command() -> Command {
@@ -65,6 +66,92 @@ fn invalid_sources_never_emit_partial_formatted_text() {
         assert!(!result.stderr.is_empty());
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
+}
+
+#[test]
+fn write_matches_stdout_preserves_permissions_and_leaves_formatted_files_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source with spaces.srx");
+    fs::write(&path, "fn example(){}").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    let expected = command().arg(&path).output().unwrap();
+    assert!(expected.status.success());
+    for _ in 0..2 {
+        let before = fs::metadata(&path).unwrap();
+        let result = command()
+            .args(["--write", "source with spaces.srx"])
+            .current_dir(directory.path())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(result.stdout.is_empty());
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(after.mode(), before.mode());
+        assert_eq!(after.uid(), before.uid());
+        assert_eq!(after.gid(), before.gid());
+        if before.len() == after.len() {
+            assert_eq!(before.ino(), after.ino());
+        }
+        assert_eq!(fs::read(&path).unwrap(), expected.stdout);
+    }
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn write_rejects_links_and_invalid_input_without_changing_any_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("main.srx");
+    let original = "fn example(){}";
+    fs::write(&path, original).unwrap();
+    let linked = directory.path().join("symbolic.srx");
+    symlink(&path, &linked).unwrap();
+    let rejected = command()
+        .arg("--write")
+        .arg(&linked)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(linked.symlink_metadata().unwrap().is_symlink());
+    let hard_linked = directory.path().join("hard.srx");
+    fs::hard_link(&path, &hard_linked).unwrap();
+    let rejected = command()
+        .arg("--write")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert_eq!(
+        fs::read_to_string(&hard_linked).unwrap(),
+        original
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+    let broken = directory.path().join("broken.srx");
+    fs::write(&broken, "fn broken(").unwrap();
+    let rejected = command()
+        .arg("--write")
+        .arg(&broken)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert_eq!(fs::read_to_string(broken).unwrap(), "fn broken(");
+    assert!(
+        !command()
+            .args(["--write", "-"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !command()
+            .args(["--write", "--check"])
+            .arg(&path)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
 }
 
 #[test]
