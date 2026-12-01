@@ -3,7 +3,10 @@ use std::fs;
 use std::io::Write as _;
 
 use syrox_engine::{
-    catalog::{Catalog, CatalogError, CatalogLock, LOCK_FILE},
+    catalog::{
+        Catalog, CatalogError, CatalogLock, LOCK_FILE,
+        artifacts::{authorize_artifacts, authorize_artifacts_for_cache},
+    },
     project::{
         CheckConfiguration, check_path_with, check_project_lock_with, lock_project_with,
         plan_project_package_with,
@@ -36,9 +39,6 @@ pub(super) fn execute(
         {
             return Err("write the descriptor beside its bundles in --evidence".into());
         }
-        use syrox_engine::catalog::artifacts::{
-            authorize_artifacts, authorize_artifacts_for_cache,
-        };
         let cancellation = syrox_engine::cancellation::Cancellation::default();
         let descriptor = if let Some(cache_output) = cache_output {
             authorize_artifacts_for_cache(

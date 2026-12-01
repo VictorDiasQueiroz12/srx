@@ -3,7 +3,7 @@ use super::{ArtifactError, check, invalid};
 use crate::{
     acquire::https::{
         DownloadRequest, HttpsError, HttpsTransportPolicy, MAX_HTTPS_DEADLINE_SECONDS,
-        download_authenticated, download_into,
+        download_into,
     },
     cancellation::{Cancellation, cancellation_io, is_cancellation_io},
     result::{
@@ -33,22 +33,37 @@ impl Cache {
         }
     }
 
-    fn request<'a>(&self, url: &'a str, maximum_bytes: u64) -> DownloadRequest<'a> {
-        DownloadRequest {
-            url,
-            maximum_bytes,
-            policy: HttpsTransportPolicy {
-                deadline: Duration::from_secs(MAX_HTTPS_DEADLINE_SECONDS),
-                maximum_redirects: 0,
+    fn download(
+        &self,
+        resource: &str,
+        digest: ContentDigest,
+        maximum_bytes: u64,
+        start: Instant,
+        cancellation: &Cancellation,
+        append: impl FnMut(&[u8]) -> Result<(), HttpsError>,
+    ) -> Result<(), ArtifactError> {
+        let url = format!("{}/{resource}/sha256/{digest}", self.origin);
+        download_into(
+            DownloadRequest {
+                url: &url,
+                maximum_bytes,
+                policy: HttpsTransportPolicy {
+                    deadline: Duration::from_secs(MAX_HTTPS_DEADLINE_SECONDS),
+                    maximum_redirects: 0,
+                },
+                #[cfg(test)]
+                test_certificate: self.test_certificate.clone(),
+                #[cfg(not(test))]
+                test_certificate: None,
+                accept: None,
+                hosts: None,
+                redirect_origins: Some(&[]),
             },
-            #[cfg(test)]
-            test_certificate: self.test_certificate.clone(),
-            #[cfg(not(test))]
-            test_certificate: None,
-            accept: None,
-            hosts: None,
-            redirect_origins: Some(&[]),
-        }
+            start,
+            cancellation,
+            append,
+        )
+        .map_err(|error| transfer_error(digest, error))
     }
 
     pub(super) fn import(
@@ -67,13 +82,18 @@ impl Cache {
             ));
         }
         let expected = manifest.encode()?;
-        let url = format!("{}/results/sha256/{pin}", self.origin);
-        let received = download_authenticated(
-            self.request(&url, expected.len() as u64),
+        let mut received = Vec::new();
+        self.download(
+            "results",
+            pin,
+            expected.len() as u64,
             start,
             cancellation,
-        )
-        .map_err(|error| transfer_error(pin, error))?;
+            |chunk| {
+                received.extend_from_slice(chunk);
+                Ok(())
+            },
+        )?;
         if received != expected || ContentDigest::sha256(&received) != pin {
             return Err(remote(
                 pin,
@@ -128,9 +148,10 @@ impl Cache {
             let maximum = remaining.min(crate::build::MAX_OUTPUT_BYTES);
             let mut size = 0;
             let mut hasher = Sha256::new();
-            let url = format!("{}/objects/sha256/{digest}", self.origin);
-            download_into(
-                self.request(&url, maximum),
+            self.download(
+                "objects",
+                digest,
+                maximum,
                 start,
                 cancellation,
                 |chunk| {
@@ -139,8 +160,7 @@ impl Cache {
                     size += chunk.len() as u64;
                     Ok(())
                 },
-            )
-            .map_err(|error| transfer_error(digest, error))?;
+            )?;
             if ContentDigest::from_sha256_hash(hasher.finalize().into()) != digest {
                 return Err(remote(
                     digest,
