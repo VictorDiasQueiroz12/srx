@@ -380,6 +380,22 @@ pub(crate) fn download_authenticated(
     cancellation: &crate::cancellation::Cancellation,
 ) -> Result<Vec<u8>, HttpsError> {
     let mut bytes = Vec::new();
+    download_into(request, start, cancellation, |chunk| {
+        bytes.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok(bytes)
+}
+
+/// Stream an entire bounded response into private caller-owned staging.
+/// The caller verifies content and decides separately when to publish it.
+#[cfg(target_os = "linux")]
+pub(crate) fn download_into(
+    request: DownloadRequest<'_>,
+    start: std::time::Instant,
+    cancellation: &crate::cancellation::Cancellation,
+    append: impl FnMut(&[u8]) -> Result<(), HttpsError>,
+) -> Result<(), HttpsError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -388,12 +404,8 @@ pub(crate) fn download_authenticated(
         request,
         start,
         cancellation,
-        |chunk| {
-            bytes.extend_from_slice(chunk);
-            Ok(())
-        },
-    ))?;
-    Ok(bytes)
+        append,
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -610,6 +622,11 @@ fn abort_with_error(staging: StoreStaging, primary: HttpsError) -> HttpsError {
 }
 
 #[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::{
+    serve_observed as serve_observed_test_https, serve_scripted as serve_test_https,
+};
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::fs;
     use std::io::{Read as _, Write as _};
@@ -670,6 +687,32 @@ mod tests {
         rustls::pki_types::CertificateDer<'static>,
         thread::JoinHandle<()>,
     ) {
+        serve_scripted(
+            responses
+                .into_iter()
+                .map(|(bytes, delay)| (None, bytes, delay))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn serve_scripted(
+        responses: Vec<(Option<String>, Vec<u8>, Duration)>,
+    ) -> (
+        String,
+        rustls::pki_types::CertificateDer<'static>,
+        thread::JoinHandle<()>,
+    ) {
+        serve_observed(responses, |_| {})
+    }
+
+    pub(crate) fn serve_observed(
+        responses: Vec<(Option<String>, Vec<u8>, Duration)>,
+        observe: impl Fn(usize) + Send + 'static,
+    ) -> (
+        String,
+        rustls::pki_types::CertificateDer<'static>,
+        thread::JoinHandle<()>,
+    ) {
         let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         let certificate = issued.cert.der().clone();
         // Use the same explicit provider as production, including VM builds.
@@ -691,25 +734,34 @@ mod tests {
             listener.local_addr().unwrap().port()
         );
         let worker = thread::spawn(move || {
-            for (response, delay) in responses {
+            for (index, (path, response, delay)) in responses.into_iter().enumerate() {
+                let timeout = Duration::from_secs(if path.is_some() {
+                    10
+                } else {
+                    3
+                });
                 let start = std::time::Instant::now();
                 let (socket, _) = loop {
                     match listener.accept() {
                         Ok(connection) => break connection,
                         Err(error)
                             if error.kind() == std::io::ErrorKind::WouldBlock
-                                && start.elapsed() < Duration::from_secs(3) =>
+                                && start.elapsed() < timeout =>
                         {
                             thread::sleep(Duration::from_millis(5));
                         }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(
+                                path.is_none(),
+                                "expected TLS request for {path:?}"
+                            );
+                            return;
+                        }
                         Err(error) => panic!("TLS test server failed to accept: {error}"),
                     }
                 };
                 socket.set_nonblocking(false).unwrap();
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(3)))
-                    .unwrap();
+                socket.set_read_timeout(Some(timeout)).unwrap();
                 let mut stream = rustls::StreamOwned::new(
                     rustls::ServerConnection::new(std::sync::Arc::new(config.clone())).unwrap(),
                     socket,
@@ -726,8 +778,17 @@ mod tests {
                         Ok(read) => length += read,
                     }
                 }
+                if let Some(path) = path {
+                    assert!(
+                        request[..length]
+                            .starts_with(format!("GET {path} HTTP/1.1\r\n").as_bytes()),
+                        "{:?}",
+                        String::from_utf8_lossy(&request[..length]),
+                    );
+                }
                 if delay.is_zero() {
                     let _ = stream.write_all(&response);
+                    observe(index);
                 } else {
                     let header_end = response
                         .windows(4)
@@ -735,9 +796,11 @@ mod tests {
                         .map_or(response.len(), |position| position + 4);
                     let _ = stream.write_all(&response[..header_end]);
                     let _ = stream.flush();
+                    observe(index);
                     thread::sleep(delay);
                     let _ = stream.write_all(&response[header_end..]);
                 }
+                stream.conn.send_close_notify();
                 let _ = stream.flush();
             }
         });

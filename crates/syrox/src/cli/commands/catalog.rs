@@ -18,6 +18,9 @@ pub(crate) enum Command {
         /// Descriptor must be written beside the bundles it authorizes.
         #[arg(long)]
         output: PathBuf,
+        /// Export the verified objects and manifests to a new HTTPS cache directory.
+        #[arg(long)]
+        cache_output: Option<PathBuf>,
     },
     /// Generate only release data, retaining shared selectors and construction.
     Generate {

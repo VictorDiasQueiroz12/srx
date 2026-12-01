@@ -10,6 +10,7 @@ use std::path::PathBuf;
 pub(crate) struct ArtifactSelection {
     policy: ArtifactPolicy,
     directory: PathBuf,
+    cache: Option<cache::Cache>,
     descriptor: Option<ArtifactDescriptor>,
     fingerprints: BTreeMap<PlanPackageId, String>,
     authorized_roots: std::collections::BTreeSet<String>,
@@ -30,6 +31,9 @@ impl ArtifactSelection {
         let mut selection = Self {
             policy: configuration.policy(),
             directory: PathBuf::new(),
+            cache: configuration
+                .cache_origin()
+                .map(cache::Cache::new),
             descriptor: None,
             fingerprints: BTreeMap::new(),
             authorized_roots: std::collections::BTreeSet::new(),
@@ -37,14 +41,39 @@ impl ArtifactSelection {
         if selection.policy == ArtifactPolicy::Compile {
             return Ok(selection);
         }
-        let (path, expected) = configuration
+        let path = configuration
+            .descriptor_path()
+            .ok_or_else(|| invalid("missing descriptor path"))?;
+        let publisher = configuration.publisher();
+        let bytes = match read_file(path, MAX_DESCRIPTOR) {
+            Err(ArtifactError::Io(error))
+                if publisher.is_some() && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return match selection.policy {
+                    ArtifactPolicy::Require => Err(ArtifactError::Missing(
+                        "publisher descriptor".into(),
+                    )),
+                    _ => Ok(selection),
+                };
+            }
+            result => result?,
+        };
+        let digest = ContentDigest::sha256(&bytes);
+        if configuration
             .descriptor()
-            .ok_or_else(|| invalid("missing descriptor pin"))?;
-        let bytes = read_file(path, MAX_DESCRIPTOR)?;
-        if ContentDigest::sha256(&bytes) != expected {
+            .is_some_and(|(_, expected)| expected != digest)
+        {
             return Err(invalid(
                 "descriptor content differs from configured pin",
             ));
+        }
+        if let Some(publisher) = publisher {
+            match publisher::verify_local(publisher, digest) {
+                Err(ArtifactError::Untrusted(_)) if selection.policy == ArtifactPolicy::Prefer => {
+                    return Ok(selection);
+                }
+                result => result?,
+            }
         }
         let descriptor: ArtifactDescriptor =
             serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
@@ -86,6 +115,13 @@ impl ArtifactSelection {
             .clone_into(&mut selection.directory);
         selection.descriptor = Some(descriptor);
         Ok(selection)
+    }
+    #[cfg(test)]
+    pub(super) fn set_test_cache_certificate(
+        &mut self,
+        certificate: rustls::pki_types::CertificateDer<'static>,
+    ) {
+        self.cache.as_mut().unwrap().test_certificate = Some(certificate);
     }
     pub(crate) fn select(
         &self,
@@ -144,6 +180,7 @@ impl SelectedArtifact<'_> {
     pub(crate) fn import(
         &self,
         store: &Store,
+        offline: bool,
         cancellation: &Cancellation,
     ) -> Result<Option<ImportedArtifact>, ArtifactError> {
         check(cancellation)?;
@@ -188,6 +225,44 @@ impl SelectedArtifact<'_> {
                 )?,
                 outputs: outputs.clone(),
             }));
+        }
+        if !offline && let Some(cache) = &self.selection.cache {
+            let mut refusal = None;
+            let start = std::time::Instant::now();
+            for (entry, outputs) in &self.candidates {
+                let manifest = pin(&entry.manifest_sha256)?;
+                let root = RootName::new(format!("artifact_{manifest}"))
+                    .map_err(|e| invalid(e.to_string()))?;
+                match cache.import(
+                    store,
+                    &root,
+                    manifest,
+                    &entry.manifest,
+                    start,
+                    cancellation,
+                ) {
+                    Ok(admitted) => {
+                        return Ok(Some(ImportedArtifact {
+                            admitted,
+                            outputs: outputs.clone(),
+                        }));
+                    }
+                    Err(
+                        error @ ArtifactError::Remote {
+                            ..
+                        },
+                    ) => {
+                        refusal.get_or_insert(error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            check(cancellation)?;
+            if self.selection.policy == ArtifactPolicy::Require
+                && let Some(error) = refusal
+            {
+                return Err(error);
+            }
         }
         if self.selection.policy == ArtifactPolicy::Require {
             return Err(ArtifactError::Missing(

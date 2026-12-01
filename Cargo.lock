@@ -4637,6 +4637,7 @@ dependencies = [
  "libc 1.0.0-alpha.5",
  "rcgen",
  "reqwest",
+ "ring",
  "roxmltree",
  "rustls",
  "serde",

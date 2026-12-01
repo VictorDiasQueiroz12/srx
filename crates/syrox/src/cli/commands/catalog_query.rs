@@ -24,6 +24,7 @@ pub(super) fn execute(
         release,
         evidence,
         output,
+        cache_output,
     } = command
     {
         let output = std::path::absolute(output)?;
@@ -35,13 +36,22 @@ pub(super) fn execute(
         {
             return Err("write the descriptor beside its bundles in --evidence".into());
         }
-        let descriptor = syrox_engine::catalog::artifacts::authorize_artifacts(
-            &path,
-            &release,
-            &evidence,
-            checks,
-            &syrox_engine::cancellation::Cancellation::default(),
-        )?;
+        use syrox_engine::catalog::artifacts::{
+            authorize_artifacts, authorize_artifacts_for_cache,
+        };
+        let cancellation = syrox_engine::cancellation::Cancellation::default();
+        let descriptor = if let Some(cache_output) = cache_output {
+            authorize_artifacts_for_cache(
+                &path,
+                &release,
+                &evidence,
+                checks,
+                &cancellation,
+                &cache_output,
+            )?
+        } else {
+            authorize_artifacts(&path, &release, &evidence, checks, &cancellation)?
+        };
         let bytes = descriptor.encode()?;
         let mut file = fs::OpenOptions::new()
             .write(true)
