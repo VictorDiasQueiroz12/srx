@@ -495,7 +495,7 @@ fn check_https_response(bytes: &[u8], gzip: bool, expected: &str) -> Result<()> 
             return Err("HTTPS qualification response is not gzip-encoded".into());
         }
         let mut decoded = Vec::new();
-        flate2::read::GzDecoder::new(body)
+        flate2::read::MultiGzDecoder::new(body)
             .take(expected.len() as u64 + 1)
             .read_to_end(&mut decoded)?;
         if decoded != expected.as_bytes() {
@@ -732,6 +732,29 @@ mod https_tests {
         assert!(check_https_response(&response, true, body).is_ok());
         response.pop();
         assert!(check_https_response(&response, true, body).is_err());
+    }
+
+    #[test]
+    fn https_response_checks_the_decoded_body_across_gzip_members() {
+        let mut response = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n".to_vec();
+        for member in [
+            "verified response",
+            " with extra content",
+        ] {
+            let mut encoder =
+                flate2::write::GzEncoder::new(&mut response, flate2::Compression::fast());
+            encoder.write_all(member.as_bytes()).unwrap();
+            encoder.finish().unwrap();
+        }
+        assert!(
+            check_https_response(
+                &response,
+                true,
+                "verified response with extra content"
+            )
+            .is_ok()
+        );
+        assert!(check_https_response(&response, true, "verified response").is_err());
     }
 
     #[test]

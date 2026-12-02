@@ -28,6 +28,19 @@ fn stable_version(version: &str) -> Option<Vec<u64>> {
         .then_some(numbers)
 }
 
+fn latest_stable<'a>(versions: impl Iterator<Item = &'a str>, even_minor: bool) -> Option<String> {
+    versions
+        .filter_map(|version| {
+            let numbers = stable_version(version)?;
+            if even_minor && !numbers[1].is_multiple_of(2) {
+                return None;
+            }
+            Some((numbers, version))
+        })
+        .max_by(|left, right| left.0.cmp(&right.0))
+        .map(|(_, version)| version.to_owned())
+}
+
 impl Catalog {
     fn newer_than_registered(&self, name: &str, version: &[u64]) -> bool {
         self.packages
@@ -265,29 +278,59 @@ impl Channel {
     /// Only numbered stable archives are accepted. HTML markup and prereleases
     /// cannot become version components or paths in a generated catalog entry.
     pub fn latest(&self, html: &str) -> Option<String> {
-        let (prefix, suffix_end) = if self.release_policy == "github-release-tag" {
-            (
-                format!("/releases/tag/{}", self.archive_prefix),
-                "\"",
-            )
-        } else {
-            (
-                self.archive_prefix.clone(),
-                self.archive_suffix.as_str(),
-            )
-        };
-        html.split(&prefix)
+        if self.release_policy == "github-release-tag" {
+            return self.latest_github_tag(html);
+        }
+        let versions = html
+            .split(&self.archive_prefix)
             .skip(1)
             .filter_map(|suffix| {
-                let (version, _) = suffix.split_once(suffix_end)?;
-                let numbers = stable_version(version)?;
-                if self.release_policy == "even-minor" && !numbers[1].is_multiple_of(2) {
+                suffix
+                    .split_once(&self.archive_suffix)
+                    .map(|(version, _)| version)
+            });
+        latest_stable(versions, self.release_policy == "even-minor")
+    }
+
+    fn latest_github_tag(&self, html: &str) -> Option<String> {
+        let releases = url::Url::parse(&self.releases).ok()?;
+        if releases.scheme() != "https" || releases.host_str() != Some("github.com") {
+            return None;
+        }
+        let mut segments = releases.path_segments()?;
+        let (owner, repo) = (segments.next()?, segments.next()?);
+        if owner.is_empty() || repo.is_empty() {
+            return None;
+        }
+        let tag_path = format!("/{owner}/{repo}/releases/tag/");
+        let origin = releases.origin().ascii_serialization();
+        let versions = html
+            .match_indices("href=")
+            .filter_map(|(index, attribute)| {
+                if !html
+                    .as_bytes()
+                    .get(index.checked_sub(1)?)?
+                    .is_ascii_whitespace()
+                {
                     return None;
                 }
-                Some((numbers, version.to_owned()))
-            })
-            .max_by(|left, right| left.0.cmp(&right.0))
-            .map(|(_, version)| version)
+                let value = &html[index + attribute.len()..];
+                let quote = match value.as_bytes().first()? {
+                    b'"' => '"',
+                    b'\'' => '\'',
+                    _ => return None,
+                };
+                let (link, _) = value[1..].split_once(quote)?;
+                let path = link.strip_prefix(&origin).unwrap_or(link);
+                if !path
+                    .get(..tag_path.len())?
+                    .eq_ignore_ascii_case(&tag_path)
+                {
+                    return None;
+                }
+                path[tag_path.len()..].strip_prefix(&self.archive_prefix)
+            });
+        latest_stable(versions, false)
     }
 }
 
