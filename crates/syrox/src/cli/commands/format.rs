@@ -1,5 +1,5 @@
-use std::fs::{File, Metadata, OpenOptions};
-use std::io::{Read as _, Write as _};
+use std::fs::{File, Metadata, OpenOptions, Permissions};
+use std::io::{self, Read as _, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
@@ -8,6 +8,9 @@ use std::process::ExitCode;
 use syrox_lang::{
     MAX_SOURCE_BYTES, formatter::FormatError, formatter::format_source, source::Source,
 };
+use xattr::FileExt as _;
+
+const ACCESS_ACL: &str = "system.posix_acl_access";
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Arguments {
@@ -44,7 +47,7 @@ fn execute_source(arguments: &Arguments) -> Result<bool, String> {
     let text = if let Some(target) = &target {
         read_source(&target.file)?
     } else if arguments.path == Path::new("-") {
-        read_source(std::io::stdin().lock())?
+        read_source(io::stdin().lock())?
     } else {
         let file = open_source(&arguments.path, false)?;
         read_source(file)?
@@ -72,7 +75,7 @@ fn execute_source(arguments: &Arguments) -> Result<bool, String> {
             target.replace(formatted.as_bytes())?;
         }
     } else {
-        std::io::stdout()
+        io::stdout()
             .lock()
             .write_all(formatted.as_bytes())
             .map_err(|error| format!("cannot write formatted source: {error}"))?;
@@ -105,7 +108,7 @@ fn open_source(path: &Path, no_follow: bool) -> Result<File, String> {
     Ok(file)
 }
 
-fn read_source(reader: impl std::io::Read) -> Result<String, String> {
+fn read_source(reader: impl io::Read) -> Result<String, String> {
     let mut bytes = Vec::new();
     reader
         .take(MAX_SOURCE_BYTES as u64 + 1)
@@ -176,10 +179,14 @@ impl WriteTarget {
         staged
             .write_all(bytes)
             .map_err(|error| error.to_string())?;
-        staged
-            .as_file()
-            .set_permissions(self.original.permissions())
-            .map_err(|error| error.to_string())?;
+        preserve_metadata(
+            &self.file,
+            staged.as_file(),
+            self.original.permissions(),
+        )
+        .map_err(|error| {
+            format!("cannot preserve file permissions or extended metadata: {error}")
+        })?;
         staged
             .as_file()
             .sync_all()
@@ -207,5 +214,36 @@ impl WriteTarget {
             .persist(&self.path)
             .map_err(|error| error.error.to_string())?;
         Ok(())
+    }
+}
+
+fn preserve_metadata(source: &File, staged: &File, permissions: Permissions) -> io::Result<()> {
+    for name in source.list_xattr()? {
+        if name.as_encoded_bytes().starts_with(b"user.") {
+            let value = source.get_xattr(&name)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "an extended attribute disappeared while formatting",
+                )
+            })?;
+            staged.set_xattr(&name, &value)?;
+        }
+    }
+    // Setting the access ACL also sets the corresponding mode bits on Linux.
+    if let Some(acl) = access_acl(source)? {
+        return staged.set_xattr(ACCESS_ACL, &acl);
+    }
+    // Drop any inherited ACL before chmod can widen its effective permissions.
+    if access_acl(staged)?.is_some() {
+        staged.remove_xattr(ACCESS_ACL)?;
+    }
+    staged.set_permissions(permissions)
+}
+
+fn access_acl(file: &File) -> io::Result<Option<Vec<u8>>> {
+    match file.get_xattr(ACCESS_ACL) {
+        // Some filesystems support user attributes without POSIX ACLs.
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(None),
+        result => result,
     }
 }

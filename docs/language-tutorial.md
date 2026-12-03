@@ -10,6 +10,8 @@ packages, or require a running systemd manager.
 
 Run these commands from the repository root, in the same shell:
 
+<!-- example: create-project -->
+
 ```sh
 examples="$PWD/examples/authoring"
 workspace=$(mktemp -d)
@@ -29,8 +31,12 @@ srx project check .
 `srx fmt FILE` prints the canonical source to stdout; `--check` instead fails
 if the file differs. Neither form edits the file. Pass `--write FILE` if you
 want to replace a regular, singly linked working file with the formatted text.
+If the formatter cannot preserve permissions, `user.*` extended attributes,
+or the POSIX access ACL, it leaves the file untouched.
 
 ## 2. Split the settings into a module
+
+<!-- example: copy-settings -->
 
 ```sh
 mkdir config assets recipes
@@ -47,6 +53,8 @@ range. `Settings` defaults the port to `8080`, but its name is required:
 Declare `config = "modules:config";` in `main.srx` to map
 `config/settings.srx` to `config::settings`. Replace the first `main.srx` with:
 
+<!-- example: split-module -->
+
 ```srx
 inputs {
     config = "modules:config";
@@ -60,12 +68,22 @@ outputs {
 }
 ```
 
-Run `srx project check .` again. `decode` validates the input against `Settings`
-before it is rendered as YAML. Try adding `port = 65536` to `assets/settings.toml`,
-then run the check again. Restore the file before continuing:
+Run the check again:
+
+<!-- example: check-module -->
+
+```sh
+srx project check .
+```
+
+`decode` validates the input against `Settings` before it is rendered as YAML.
+Try adding `port = 65536` to `assets/settings.toml`, then run the check again.
+Restore the file before continuing:
 `cp "$examples/local/assets/settings.toml" assets/`.
 
 ## 3. Export a local recipe and a Services output
+
+<!-- example: plan-local-recipe -->
 
 ```sh
 cp "$examples/local/recipes/greeting.srx" recipes/
