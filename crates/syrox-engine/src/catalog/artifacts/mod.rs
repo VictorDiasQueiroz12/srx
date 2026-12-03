@@ -23,6 +23,7 @@ mod export;
 mod publisher;
 mod selection;
 pub use authorize::{authorize_artifacts, authorize_artifacts_for_cache};
+pub use publisher::sign_artifacts;
 pub(crate) use selection::ArtifactSelection;
 #[cfg(test)]
 mod tests;

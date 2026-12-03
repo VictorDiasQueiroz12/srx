@@ -10,7 +10,9 @@ use std::path::PathBuf;
 pub(crate) struct ArtifactSelection {
     policy: ArtifactPolicy,
     directory: PathBuf,
-    cache: Option<cache::Cache>,
+    cache_directory: Option<PathBuf>,
+    cache_origin: Option<String>,
+    cache_ca: Option<PathBuf>,
     descriptor: Option<ArtifactDescriptor>,
     fingerprints: BTreeMap<PlanPackageId, String>,
     authorized_roots: std::collections::BTreeSet<String>,
@@ -31,9 +33,9 @@ impl ArtifactSelection {
         let mut selection = Self {
             policy: configuration.policy(),
             directory: PathBuf::new(),
-            cache: configuration
-                .cache_origin()
-                .map(cache::Cache::new),
+            cache_directory: configuration.cache_directory().map(Into::into),
+            cache_origin: configuration.cache_origin().map(Into::into),
+            cache_ca: configuration.cache_ca().map(Into::into),
             descriptor: None,
             fingerprints: BTreeMap::new(),
             authorized_roots: std::collections::BTreeSet::new(),
@@ -115,13 +117,6 @@ impl ArtifactSelection {
             .clone_into(&mut selection.directory);
         selection.descriptor = Some(descriptor);
         Ok(selection)
-    }
-    #[cfg(test)]
-    pub(super) fn set_test_cache_certificate(
-        &mut self,
-        certificate: rustls::pki_types::CertificateDer<'static>,
-    ) {
-        self.cache.as_mut().unwrap().test_certificate = Some(certificate);
     }
     pub(crate) fn select(
         &self,
@@ -226,48 +221,71 @@ impl SelectedArtifact<'_> {
                 outputs: outputs.clone(),
             }));
         }
-        if !offline && let Some(cache) = &self.selection.cache {
-            let mut refusal = None;
-            let start = std::time::Instant::now();
-            for (entry, outputs) in &self.candidates {
-                let manifest = pin(&entry.manifest_sha256)?;
-                let root = RootName::new(format!("artifact_{manifest}"))
-                    .map_err(|e| invalid(e.to_string()))?;
-                match cache.import(
-                    store,
-                    &root,
-                    manifest,
-                    &entry.manifest,
-                    start,
-                    cancellation,
-                ) {
-                    Ok(admitted) => {
-                        return Ok(Some(ImportedArtifact {
-                            admitted,
-                            outputs: outputs.clone(),
-                        }));
-                    }
-                    Err(
-                        error @ ArtifactError::Remote {
-                            ..
-                        },
-                    ) => {
-                        refusal.get_or_insert(error);
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            check(cancellation)?;
-            if self.selection.policy == ArtifactPolicy::Require
-                && let Some(error) = refusal
-            {
-                return Err(error);
+        if let Some(directory) = &self.selection.cache_directory
+            && let Some(imported) = self.import_cache(
+                store,
+                &cache::Cache::Directory(directory),
+                cancellation,
+            )?
+        {
+            return Ok(Some(imported));
+        }
+        if !offline && let Some(origin) = &self.selection.cache_origin {
+            let cache = cache::Cache::https(origin, self.selection.cache_ca.as_deref())?;
+            if let Some(imported) = self.import_cache(store, &cache, cancellation)? {
+                return Ok(Some(imported));
             }
         }
         if self.selection.policy == ArtifactPolicy::Require {
             return Err(ArtifactError::Missing(
                 self.candidates[0].0.locked.identity.clone(),
             ));
+        }
+        Ok(None)
+    }
+
+    fn import_cache(
+        &self,
+        store: &Store,
+        cache: &cache::Cache<'_>,
+        cancellation: &Cancellation,
+    ) -> Result<Option<ImportedArtifact>, ArtifactError> {
+        let mut refusal = None;
+        let start = std::time::Instant::now();
+        for (entry, outputs) in &self.candidates {
+            let manifest = pin(&entry.manifest_sha256)?;
+            let root = RootName::new(format!("artifact_{manifest}"))
+                .map_err(|e| invalid(e.to_string()))?;
+            match cache.import(
+                store,
+                &root,
+                manifest,
+                &entry.manifest,
+                start,
+                cancellation,
+            ) {
+                Ok(Some(admitted)) => {
+                    return Ok(Some(ImportedArtifact {
+                        admitted,
+                        outputs: outputs.clone(),
+                    }));
+                }
+                Ok(None) => {}
+                Err(
+                    error @ ArtifactError::Remote {
+                        ..
+                    },
+                ) => {
+                    refusal.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        check(cancellation)?;
+        if self.selection.policy == ArtifactPolicy::Require
+            && let Some(error) = refusal
+        {
+            return Err(error);
         }
         Ok(None)
     }

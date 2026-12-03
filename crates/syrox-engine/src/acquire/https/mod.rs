@@ -339,12 +339,16 @@ async fn stream_https(
     cancellation: &crate::cancellation::Cancellation,
     mut staging: StoreStaging,
 ) -> Result<StoreStaging, HttpsError> {
+    let custom_roots = match test_certificate.map(single_root).transpose() {
+        Ok(roots) => roots,
+        Err(error) => return Err(abort_with_error(staging, error)),
+    };
     let result = download_https(
         DownloadRequest {
             url: &request.url,
             maximum_bytes: request.maximum_bytes,
             policy,
-            test_certificate,
+            custom_roots: custom_roots.as_ref(),
             accept: None,
             hosts: None,
             redirect_origins: request.redirect_origins.as_deref(),
@@ -361,11 +365,23 @@ async fn stream_https(
 }
 
 #[cfg(target_os = "linux")]
+fn single_root(
+    certificate: rustls::pki_types::CertificateDer<'static>,
+) -> Result<rustls::RootCertStore, HttpsError> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(certificate)
+        .map_err(|_| HttpsError::Transport)?;
+    Ok(roots)
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) struct DownloadRequest<'a> {
     pub(crate) url: &'a str,
     pub(crate) maximum_bytes: u64,
     pub(crate) policy: HttpsTransportPolicy,
-    pub(crate) test_certificate: Option<rustls::pki_types::CertificateDer<'static>>,
+    /// An explicit anchor set confined to the requested origin.
+    pub(crate) custom_roots: Option<&'a rustls::RootCertStore>,
     pub(crate) accept: Option<&'a str>,
     pub(crate) hosts: Option<&'a [&'a str]>,
     pub(crate) redirect_origins: Option<&'a [url::Origin]>,
@@ -421,23 +437,26 @@ async fn download_https(
         url: requested_url,
         maximum_bytes,
         policy,
-        test_certificate,
+        custom_roots,
         accept,
         hosts,
         redirect_origins,
     } = request;
     let mut url = validate_https_url(requested_url)?;
-    let mut roots = rustls::RootCertStore::empty();
-    for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+    let roots = if let Some(roots) = custom_roots {
+        if roots.is_empty() {
+            return Err(HttpsError::InvalidPolicy);
+        }
+        roots.clone()
+    } else {
+        let mut roots = rustls::RootCertStore::empty();
+        for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+            roots
+                .add(der.clone())
+                .map_err(|_| HttpsError::Transport)?;
+        }
         roots
-            .add(der.clone())
-            .map_err(|_| HttpsError::Transport)?;
-    }
-    if let Some(certificate) = test_certificate {
-        roots
-            .add(certificate)
-            .map_err(|_| HttpsError::Transport)?;
-    }
+    };
     // Choose a provider per connection, independent of Cargo feature unification
     // and any process-global provider installed by an embedding application.
     let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
@@ -514,7 +533,9 @@ async fn download_https(
                 .join(location)
                 .map_err(|_| HttpsError::UnsafeRedirect)?;
             let next = validate_https_url(next.as_str()).map_err(|_| HttpsError::UnsafeRedirect)?;
-            if redirect_origins.is_some_and(|allowed| !allowed.contains(&next.origin())) {
+            if (custom_roots.is_some() && next.origin() != url.origin())
+                || redirect_origins.is_some_and(|allowed| !allowed.contains(&next.origin()))
+            {
                 return Err(HttpsError::UnsafeRedirect);
             }
             url = next;
@@ -827,7 +848,7 @@ mod tests {
                 url: &url,
                 maximum_bytes: 40,
                 policy: HttpsTransportPolicy::default(),
-                test_certificate: Some(certificate),
+                custom_roots: Some(&single_root(certificate).unwrap()),
                 accept: Some("application/vnd.github.sha"),
                 hosts: None,
                 redirect_origins: None,
@@ -843,7 +864,7 @@ mod tests {
                 url: "https://example.org/unauthorized",
                 maximum_bytes: 40,
                 policy: HttpsTransportPolicy::default(),
-                test_certificate: None,
+                custom_roots: None,
                 accept: None,
                 hosts: Some(&["api.github.com", "codeload.github.com"]),
                 redirect_origins: None,

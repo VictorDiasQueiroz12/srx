@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// A missing or untrusted selection may compile only under Prefer.
-/// Integrity errors in authorized local bundles or Store objects never do.
+/// Integrity errors in authorized local caches, bundles or Store objects never do.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ArtifactPolicy {
     #[default]
@@ -20,6 +20,8 @@ pub struct ArtifactConfiguration {
     descriptor_pin: Option<ContentDigest>,
     publisher: Option<ArtifactPublisher>,
     cache_origin: Option<String>,
+    cache_ca: Option<PathBuf>,
+    cache_directory: Option<PathBuf>,
 }
 
 impl ArtifactConfiguration {
@@ -37,13 +39,7 @@ impl ArtifactConfiguration {
                 ));
             }
         };
-        let descriptor = string(&mut fields, "descriptor")?
-            .map(|value| {
-                let path = PathBuf::from(value);
-                absolute_path(&path)?;
-                Ok::<_, ConfigurationError>(path)
-            })
-            .transpose()?;
+        let descriptor = path_field(&mut fields, "descriptor")?;
         let descriptor_pin = string(&mut fields, "descriptor-sha256")?
             .map(|value| {
                 value.parse().map_err(|_| {
@@ -66,10 +62,18 @@ impl ArtifactConfiguration {
                 "artifacts.cache-origin requires a publisher policy",
             ));
         }
+        let cache_ca = path_field(&mut fields, "cache-ca")?;
+        if cache_ca.is_some() && cache_origin.is_none() {
+            return Err(invalid(
+                "artifacts.cache-ca requires artifacts.cache-origin",
+            ));
+        }
+        let cache_directory = path_field(&mut fields, "cache-directory")?;
         if descriptor.is_none()
             && (policy != ArtifactPolicy::Compile
                 || publisher.is_some()
-                || descriptor_pin.is_some())
+                || descriptor_pin.is_some()
+                || cache_directory.is_some())
         {
             return Err(invalid(
                 "artifact selection requires a descriptor",
@@ -87,6 +91,8 @@ impl ArtifactConfiguration {
             descriptor_pin,
             publisher,
             cache_origin,
+            cache_ca,
+            cache_directory,
         })
     }
 
@@ -107,6 +113,22 @@ impl ArtifactConfiguration {
     pub(crate) fn cache_origin(&self) -> Option<&str> {
         self.cache_origin.as_deref()
     }
+    pub(crate) fn cache_ca(&self) -> Option<&Path> {
+        self.cache_ca.as_deref()
+    }
+    pub(crate) fn cache_directory(&self) -> Option<&Path> {
+        self.cache_directory.as_deref()
+    }
+}
+
+fn path_field(fields: &mut toml::Table, name: &str) -> Result<Option<PathBuf>, ConfigurationError> {
+    string(fields, name)?
+        .map(|value| {
+            let path = PathBuf::from(value);
+            absolute_path(&path)?;
+            Ok(path)
+        })
+        .transpose()
 }
 
 #[derive(Clone, Debug)]
