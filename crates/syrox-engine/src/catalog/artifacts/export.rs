@@ -1,5 +1,9 @@
 //! Export immutable cache files from qualified results without rewriting identities.
-use super::{ArtifactError, check, invalid};
+use super::{
+    ArtifactError,
+    cache::{OBJECT_DIRECTORY, RESULT_DIRECTORY},
+    check, invalid,
+};
 use crate::{
     cancellation::{Cancellation, cancellation_io},
     platform::linux::fd,
@@ -35,9 +39,9 @@ impl CacheExport {
         })?;
         let stage = tempfile::tempdir_in(parent_path)?;
         fs::create_dir(stage.path().join("results"))?;
-        fs::create_dir(stage.path().join("results/sha256"))?;
+        fs::create_dir(stage.path().join(RESULT_DIRECTORY))?;
         fs::create_dir(stage.path().join("objects"))?;
-        fs::create_dir(stage.path().join("objects/sha256"))?;
+        fs::create_dir(stage.path().join(OBJECT_DIRECTORY))?;
         Ok(Self {
             destination,
             parent,
@@ -87,7 +91,7 @@ impl CacheExport {
             let mut file = File::create_new(
                 self.stage
                     .path()
-                    .join("objects/sha256")
+                    .join(OBJECT_DIRECTORY)
                     .join(digest.to_string()),
             )?;
             let mut buffer = vec![0; 64 * 1024];
@@ -120,7 +124,7 @@ impl CacheExport {
             let mut file = File::create_new(
                 self.stage
                     .path()
-                    .join("results/sha256")
+                    .join(RESULT_DIRECTORY)
                     .join(pin.to_string()),
             )?;
             file.write_all(&bytes)?;
@@ -136,8 +140,8 @@ impl CacheExport {
             ))
         })?;
         for relative in [
-            "objects/sha256",
-            "results/sha256",
+            OBJECT_DIRECTORY,
+            RESULT_DIRECTORY,
             "objects",
             "results",
             "",
