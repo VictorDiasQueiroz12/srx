@@ -5,7 +5,7 @@ use std::io::Write as _;
 use syrox_engine::{
     catalog::{
         Catalog, CatalogError, CatalogLock, LOCK_FILE,
-        artifacts::{authorize_artifacts, authorize_artifacts_for_cache},
+        artifacts::{authorize_artifacts, authorize_artifacts_for_cache, sign_artifacts},
     },
     project::{
         CheckConfiguration, check_path_with, check_project_lock_with, lock_project_with,
@@ -21,6 +21,33 @@ pub(super) fn execute(
 ) -> Result<String, Box<dyn std::error::Error>> {
     if let Command::New(arguments) = command {
         return super::catalog_authoring::generate(&arguments, checks);
+    }
+    if let Command::SignArtifacts {
+        descriptor,
+        key_file,
+        public_key,
+        output,
+    } = command
+    {
+        let digest = if key_file.as_os_str() == "-" {
+            sign_artifacts(
+                &descriptor,
+                std::io::stdin().lock(),
+                public_key.as_bytes(),
+                &output,
+            )?
+        } else {
+            sign_artifacts(
+                &descriptor,
+                fs::File::open(key_file)?,
+                public_key.as_bytes(),
+                &output,
+            )?
+        };
+        return Ok(format!(
+            "signed artifact descriptor sha256 {digest}\nsignature {}",
+            output.display()
+        ));
     }
     if let Command::AuthorizeArtifacts {
         path,
@@ -101,6 +128,9 @@ pub(super) fn execute(
     }
     let path = match &command {
         Command::New(..)
+        | Command::SignArtifacts {
+            ..
+        }
         | Command::AuthorizeArtifacts {
             ..
         }
@@ -204,6 +234,9 @@ pub(super) fn execute(
             ..
         } => unreachable!("handled before admission"),
         Command::New(..)
+        | Command::SignArtifacts {
+            ..
+        }
         | Command::AuthorizeArtifacts {
             ..
         }

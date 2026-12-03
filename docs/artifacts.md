@@ -61,9 +61,9 @@ revoked-keys = [] # SHA-256 fingerprints of raw public keys, in lowercase hex
 Configure trust in a host's user configuration or in a separate user-managed
 file supplied with `--config`. A project or an artifact directory cannot enroll
 its own keys. Obtain and verify the public keys through an independent trusted
-channel. For air-gapped use, transfer the descriptor, signature, bundles and
-matching locked catalog separately from the trust decision, and run with
-`--offline`.
+channel. For air-gapped use, transfer the descriptor, signature, matching
+locked catalog, and either the bundles or the exported cache directory
+separately from the trust decision, and run with `--offline`.
 
 To rotate a key, add the replacement to `trusted-keys` before switching the
 publisher over. Remove the retired key once it is no longer needed. For a
@@ -86,47 +86,148 @@ Sign the bytes produced by the artifact authorizer after reviewing the
 qualification evidence. Do not reserialize or reformat the descriptor after
 signing. The sidecar changes neither the descriptor nor any Store identity.
 
-## Use an HTTPS cache or mirror
-
-Add the following to the `[artifacts]` table of the signed configuration above:
-
-```toml
-cache-origin = "https://cache.example.org"
+```sh
+srx catalog sign-artifacts ./release/artifacts.json \
+  --key-file /secure/publisher-ed25519.pem \
+  --public-key "$PUBLISHER_PUBLIC_KEY_HEX" --output ./release/artifacts.sig
 ```
 
-Use the matching catalog, descriptor and signature files locally; they are not
-discovered or fetched from the cache. The cache must serve ordinary package
-closures as static files at these paths:
+The private key is an unencrypted Ed25519 PKCS#8 PEM file, such as one created
+by `openssl genpkey -algorithm Ed25519`. `--key-file -` reads it from stdin
+instead. The command checks the reviewed raw public key and refuses to
+overwrite a signature. A mirror of an already signed release needs no private
+key.
+
+## Export on host A and build on host B
+
+Use a catalog release with published `artifacts.json` and `artifacts.sig`
+assets and a qualified GNU `hello` 2.12.1 entry. Both hosts must use the
+same `catalog-<full-commit-SHA>` tag and a compatible `srx` and GitHub CLI
+with attestation support. The catalog
+workflow must first be enabled with a compatible core pin and cache
+credentials to publish those assets.
+
+### Host A: export, check, and serve the directory
+
+From an empty working directory, check out the exact release and download its
+qualified bundles and signed descriptor. Replace `TAG` with the chosen tag:
+
+```sh
+TAG=catalog-REPLACE_WITH_FULL_COMMIT_SHA
+git clone --branch "$TAG" --depth 1 https://github.com/ryro-hq/srx-pkgs.git
+mkdir -p .srx/release .srx/evidence .srx/authority
+gh release download "$TAG" -R ryro-hq/srx-pkgs -D .srx/release \
+  -p catalog-payload.tar.gz -p catalog-payload.tar.gz.sha256
+gh release download "$TAG" -R ryro-hq/srx-pkgs -D .srx/authority \
+  -p artifacts.json -p artifacts.sig
+```
+
+Verify the archive before unpacking it; stop if any command fails. Generate a fresh cache directory using
+the checked-out locks and the release's `manifest.json`. Serve it only if the
+regenerated descriptor matches the release's signed descriptor byte for byte:
+
+```sh
+(cd .srx/release && sha256sum --check catalog-payload.tar.gz.sha256)
+gh attestation verify .srx/release/catalog-payload.tar.gz -R ryro-hq/srx-pkgs \
+  --signer-workflow ryro-hq/srx-pkgs/.github/workflows/catalog.yml \
+  --source-digest "${TAG#catalog-}" --deny-self-hosted-runners
+tar -xzf .srx/release/catalog-payload.tar.gz -C .srx/evidence
+srx catalog authorize-artifacts ./srx-pkgs --release .srx/evidence/manifest.json \
+  --evidence .srx/evidence --output .srx/evidence/artifacts.json \
+  --cache-output ./.srx/cache
+cmp .srx/evidence/artifacts.json .srx/authority/artifacts.json
+```
+
+The export directory must not already exist. To use it directly on disk, put
+`cache-directory = "/absolute/path/.srx/cache"` in `[artifacts]`, with `descriptor`
+and `[artifacts.publisher].signature` pointing into `.srx/authority` (not the
+evidence directory containing the bundles). Follow the project and build
+commands for host B below, with `--offline` and no `cache-origin` or `cache-ca`.
+
+To serve the same directory to host B, use a certificate for the hostname
+host B will use (`cache.lan` here). The TLS chain and private key stay outside
+the served directory. For example, with Python 3.14 on a trusted LAN:
+
+```sh
+python3.14 -m http.server --bind 0.0.0.0 --directory ./.srx/cache \
+  --tls-cert /secure/cache.lan-fullchain.pem --tls-key /secure/cache.lan-key.pem 8443
+```
+
+### Host B: configure trust and import `.#hello`
+
+Check out the same tag beside the client project and download the two
+authority files from that release. They are not discovered through HTTPS
+cache access. If the cache server uses a private CA, get its CA certificate
+through a trusted channel. Obtain the publisher key independently; the CA
+authenticates the HTTPS server, not the publisher.
+
+```sh
+TAG=catalog-REPLACE_WITH_FULL_COMMIT_SHA
+git clone --branch "$TAG" --depth 1 https://github.com/ryro-hq/srx-pkgs.git
+mkdir -p hello-project/.srx/authority
+cd hello-project
+gh release download "$TAG" -R ryro-hq/srx-pkgs -D .srx/authority \
+  -p artifacts.json -p artifacts.sig
+```
+
+Save this as `main.srx`:
+
+```srx
+inputs { pkgs = "path:../srx-pkgs"; }
+
+let packages = pkgs.forPlatform { system = "linux-x86_64"; };
+pub let hello = package_recipe(packages.hello { version = "2.12.1"; });
+```
+
+Save this as `cache.toml` with the real absolute paths and the reviewed public
+key. Resolve `cache.lan` to host A. Omit `cache-ca` for a server authenticated
+by the bundled public roots; when it is set, only the specified roots are
+used for the exact `cache-origin` (scheme, host and port).
+
+```toml
+[artifacts]
+policy = "require"
+descriptor = "/absolute/path/hello-project/.srx/authority/artifacts.json"
+cache-origin = "https://cache.lan:8443"
+cache-ca = "/absolute/path/cache-lan-ca.pem" # PEM certificate(s), or one DER certificate
+
+[artifacts.publisher]
+signature = "/absolute/path/hello-project/.srx/authority/artifacts.sig"
+trusted-keys = ["<reviewed raw Ed25519 public key in lowercase hex>"]
+```
+
+```sh
+srx project lock .
+srx build .#hello --config ./cache.toml --store ./.srx/store
+```
+
+The build reports `imported` and the `manifest` digest. With a fresh Store on
+each host, the local and HTTPS imports of this export report the same digest.
+Do not set `cache-directory` on host B if you want to exercise HTTPS.
+
+### Cache layout and fallback
+
+Serve these exact files without compression or redirects:
 
 | Path | Exact body |
 | --- | --- |
 | `/results/sha256/<digest>` | Canonical result manifest, including its existing format header |
 | `/objects/sha256/<digest>` | Raw bytes of an output object referenced by that manifest |
 
-The filenames are the existing lowercase SHA-256 identities. Serve raw bodies
-without compression or redirects. The HTTPS client uses the bundled TLS roots
-and does not use proxy settings. A mirror can copy the same files and serve
-them at its own HTTPS origin without any publisher private key. Publish objects
-before making their result manifest available. Cache access does not grant
-recipe-source downloads.
+The filenames are existing lowercase SHA-256 identities. A mirror can copy
+the same two trees; when publishing individual entries, publish objects before
+the manifests that reference them. The HTTPS client ignores proxy settings.
+Cache access does not grant recipe-source downloads.
 
-Publishers can add `--cache-output ./cache` to `srx catalog authorize-artifacts`
-to export both sets of files from the same qualified bundles. The cache
-directory must be new. Export does not sign, upload or rewrite any bytes or
-identities; only publish the completed export with the signed descriptor.
+The client tries an admitted Store result first, then local bundles, then
+`cache-directory`, then `cache-origin`. Both cache transports verify the
+manifest and object bytes before admission. The client bounds each transfer
+and shares a deadline across the HTTPS attempt. The temporary directory must
+have room to stage up to the ordinary package closure limit (512 MiB). System
+results are not supported by this cache path.
 
-The client tries an already admitted Store result first, then local bundles,
-then HTTPS. Only content matching the signed descriptor and the existing object
-pins can be admitted. The client bounds each transfer, uses one deadline for the
-cache attempt and stages downloaded objects in an unlinked temporary file before
-admission. The temporary directory must have room for up to the ordinary package
-closure limit (512 MiB); System results are not supported by this cache path.
-
-Omit `--offline` to use HTTPS. With `--offline`, a matching Store result may
-still be reused, but a new host needs the local bundles carried over with the
-descriptor and signature. `build --dry-run` checks authorization without
-contacting the cache. The catalog workflow must be enabled with a compatible
-core pin and production cache credentials before it can populate this layout.
+`--offline` skips HTTPS but still permits a local cache, bundles, or Store
+reuse. `build --dry-run` checks authorization without contacting the cache.
 
 ## Choose a policy
 
@@ -134,15 +235,15 @@ core pin and production cache credentials before it can populate this layout.
 | --- | --- |
 | `compile` | Default. Use the existing build and action-cache path. |
 | `prefer` | Import an exact authorized artifact when available; compile on a missing or untrusted authorization or when an HTTPS substitute is missing or refused. |
-| `require` | Require a matching authorized artifact via the Store, a local bundle or the configured HTTPS cache; fail without compiling otherwise. |
+| `require` | Require a matching authorized artifact via the Store, a local bundle, a cache directory or an HTTPS cache; fail without compiling otherwise. |
 
 Both importing policies require an absolute descriptor path and either its
 SHA-256 or a publisher policy. If a publisher policy is configured, a failed
 signature never falls back to unsigned import. A malformed authenticated
-descriptor, a changed configured pin, corrupt local bundles or Store objects,
+descriptor, a changed configured pin, corrupt local cache entries, bundles or Store objects,
 conflicting runtime outputs, and invalid authenticated manifests are errors
 under both policies. Cancelling a transfer stops realization instead of falling
-back. `--offline` permits local bundle imports and verified Store reuse; it
+back. `--offline` permits local cache and bundle imports and verified Store reuse; it
 does not grant source downloads when `prefer` falls back.
 
 ## Select packages normally

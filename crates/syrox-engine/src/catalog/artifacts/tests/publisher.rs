@@ -2,7 +2,7 @@ use super::*;
 use crate::realize::{RealizeError, RealizeOptions, realize_output, resolve_plan_output};
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
 
-const HEADER: &[u8] = b"syrox-artifact-publisher-signature\n";
+const HEADER: &str = formats::ARTIFACT_PUBLISHER_SIGNATURE_LINE;
 
 pub(super) fn key(seed: u8) -> Ed25519KeyPair {
     Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap()
@@ -10,19 +10,6 @@ pub(super) fn key(seed: u8) -> Ed25519KeyPair {
 
 pub(super) fn key_hex(key: &Ed25519KeyPair) -> ContentDigest {
     ContentDigest::from_sha256_hash(key.public_key().as_ref().try_into().unwrap())
-}
-
-fn envelope(key: &Ed25519KeyPair, descriptor: &[u8]) -> Vec<u8> {
-    let digest = ContentDigest::sha256(descriptor);
-    let message = [HEADER, digest.as_bytes()].concat();
-    let signature = key.sign(&message);
-    let key_id = ContentDigest::sha256(key.public_key().as_ref());
-    [
-        HEADER,
-        key_id.as_bytes(),
-        signature.as_ref(),
-    ]
-    .concat()
 }
 
 fn signed_user(
@@ -62,7 +49,7 @@ pub(super) fn setup(fixture: &Fixture, signer: &Ed25519KeyPair) -> Vec<u8> {
     .unwrap();
     fs::write(
         fixture.temp.path().join("artifacts.sig"),
-        envelope(signer, &descriptor),
+        super::super::publisher::sign(signer, ContentDigest::sha256(&descriptor)),
     )
     .unwrap();
     descriptor
@@ -163,7 +150,7 @@ fn changed_descriptor_and_forged_signer_id_are_rejected() {
     check();
 
     fs::write(dir.join("artifacts.json"), &descriptor).unwrap();
-    let mut forged = envelope(&other, &descriptor);
+    let mut forged = super::super::publisher::sign(&other, ContentDigest::sha256(&descriptor));
     forged[HEADER.len()..HEADER.len() + 32]
         .copy_from_slice(ContentDigest::sha256(accepted.public_key().as_ref()).as_bytes());
     fs::write(dir.join("artifacts.sig"), forged).unwrap();

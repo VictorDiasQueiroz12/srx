@@ -60,15 +60,21 @@ impl Remote {
         let origin = cache_url
             .strip_suffix("/object")
             .unwrap_or(cache_url);
-        let user = UserConfiguration::parse(
-            &self.config(origin, policy),
-            self.fixture.temp.path().join("receiver"),
-        )
-        .unwrap();
-        let mut selection = ArtifactSelection::resolve(&self.fixture.prepared, user.artifacts())?;
-        if let Some(certificate) = certificate {
-            selection.set_test_cache_certificate(certificate);
-        }
+        let config = self.config(origin, policy);
+        let config = if let Some(certificate) = certificate {
+            let ca = self.fixture.temp.path().join("cache-ca.der");
+            fs::write(&ca, certificate.as_ref()).unwrap();
+            config.replacen(
+                "[artifacts]\n",
+                &format!("[artifacts]\ncache-ca = {ca:?}\n"),
+                1,
+            )
+        } else {
+            config
+        };
+        let user =
+            UserConfiguration::parse(&config, self.fixture.temp.path().join("receiver")).unwrap();
+        let selection = ArtifactSelection::resolve(&self.fixture.prepared, user.artifacts())?;
         let selected = selection
             .select(&self.fixture.reference)?
             .unwrap();
@@ -302,7 +308,7 @@ fn wrong_manifest_and_redirects_are_refused_before_requesting_objects() {
     let mut mutated = remote.manifest_bytes.clone();
     mutated[0] ^= 1;
     for (reply, reason) in [
-        (ok(&mutated), "signed descriptor"),
+        (ok(&mutated), "authorized descriptor"),
         (b"HTTP/1.1 302 Found\r\nLocation: /fallback\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(), "redirect"),
     ] {
         let (url, cert, server) = serve_test_https(vec![
@@ -383,6 +389,17 @@ fn cache_requires_an_explicit_https_origin_and_publisher_policy() {
     let remote = Remote::new();
     let parse = |text: &str| UserConfiguration::parse(text, "/tmp/cache-config-test".into());
     assert!(parse(&remote.config("https://example.org:4443", "require")).is_ok());
+    let config = remote.config("https://example.org:4443", "require");
+    for field in [
+        "cache-ca = 'relative.pem'",
+        "cache-directory = 'relative'",
+    ] {
+        assert!(
+            parse(&config.replacen("[artifacts]", &format!("[artifacts]\n{field}"), 1)).is_err()
+        );
+    }
+    assert!(parse("[artifacts]\ncache-ca = '/tmp/cache-ca.pem'").is_err());
+    assert!(parse("[artifacts]\ncache-directory = '/tmp/cache'").is_err());
     for origin in [
         "http://example.org",
         "https://example.org/proxy",
@@ -403,4 +420,50 @@ fn cache_requires_an_explicit_https_origin_and_publisher_policy() {
         ))
         .is_err()
     );
+}
+
+#[test]
+fn local_cache_miss_can_fall_back_but_incomplete_or_corrupt_closure_cannot() {
+    let remote = Remote::new();
+    let dir = remote.fixture.temp.path();
+    let cache = dir.join("cache");
+    fs::create_dir_all(cache.join("results/sha256")).unwrap();
+    fs::create_dir_all(cache.join("objects/sha256")).unwrap();
+    let config = remote
+        .config("https://localhost:1", "prefer")
+        .replacen(
+            "[artifacts]",
+            &format!("[artifacts]\ncache-directory = {cache:?}"),
+            1,
+        );
+    let user = UserConfiguration::parse(&config, dir.join("receiver")).unwrap();
+    let store = Store::initialize(user.store()).unwrap();
+    let selection = ArtifactSelection::resolve(&remote.fixture.prepared, user.artifacts()).unwrap();
+    let selected = selection
+        .select(&remote.fixture.reference)
+        .unwrap()
+        .unwrap();
+    let import = || selected.import(&store, true, &Cancellation::default());
+    assert!(import().unwrap().is_none());
+    fs::write(
+        cache
+            .join("results/sha256")
+            .join(remote.manifest.to_string()),
+        &remote.manifest_bytes,
+    )
+    .unwrap();
+    assert!(
+        matches!(import(), Err(ArtifactError::Invalid(reason)) if reason.contains("missing object"))
+    );
+    fs::write(
+        cache
+            .join("objects/sha256")
+            .join(remote.object.to_string()),
+        b"corrupt object",
+    )
+    .unwrap();
+    assert!(
+        matches!(import(), Err(ArtifactError::Invalid(reason)) if reason.contains("manifest digest"))
+    );
+    remote.check_absent();
 }
