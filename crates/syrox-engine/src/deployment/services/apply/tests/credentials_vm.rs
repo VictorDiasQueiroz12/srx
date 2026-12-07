@@ -166,42 +166,56 @@ fn delegate(reader: &SystemdUnitName, neighbor: &SystemdUnitName, secret: &[u8])
     }
 }
 
-fn srx(workspace: &Path, args: &[&str], secret: &[u8], step: &str) -> Output {
-    checked_output(
-        as_syrox(Path::new(SRX))
-            .args(args)
-            .current_dir(workspace),
-        secret,
-        step,
-    )
+fn apply_command(workspace: &Path, candidate: &str, expected: Option<&str>) -> Command {
+    let mut command = as_syrox(Path::new(SRX));
+    command
+        .current_dir(workspace)
+        .args([
+            "services",
+            "apply",
+            candidate,
+            "--installation",
+        ])
+        .arg(workspace.join("installation"))
+        .arg("--store")
+        .arg(workspace.join("store"))
+        .arg("--cwd")
+        .arg(workspace.join("cwd"))
+        .args([
+            "--units",
+            UNITS,
+            "--systemd-system",
+            "--uid",
+        ])
+        .arg(ID.to_string())
+        .arg("--gid")
+        .arg(ID.to_string())
+        .arg("--json");
+    if let Some(pin) = expected {
+        command.args(["--expected", pin]);
+    } else {
+        command.arg("--initial");
+    }
+    command
 }
 
 fn apply(workspace: &Path, candidate: &str, expected: Option<&str>, secret: &[u8]) -> Output {
-    let mut args = vec![
-        "services",
-        "apply",
-        candidate,
-        "--installation",
-        "installation",
-        "--store",
-        "store",
-        "--cwd",
-        "cwd",
-        "--units",
-        UNITS,
-        "--systemd-system",
-        "--uid",
-        "1000",
-        "--gid",
-        "1000",
-        "--json",
-    ];
-    if let Some(pin) = expected {
-        args.extend(["--expected", pin]);
-    } else {
-        args.push("--initial");
-    }
-    srx(workspace, &args, secret, "services apply")
+    checked_output(
+        &mut apply_command(workspace, candidate, expected),
+        secret,
+        "services apply",
+    )
+}
+
+fn require_successful_apply(output: &Output, step: &str) {
+    // Partial applications report the failed resource stage on stdout as JSON.
+    // Both streams have already passed the credential scan.
+    assert!(
+        output.status.success(),
+        "{step}: {}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
 }
 
 fn observation(unit: &SystemdUnitName, secret: &[u8]) -> String {
@@ -263,16 +277,12 @@ fn witnesses(cwd: &Path) {
 
 fn recorded(workspace: &Path, secret: &[u8]) -> Vec<u8> {
     success(
-        srx(
-            workspace,
-            &[
-                "services",
-                "status",
-                "--installation",
-                "installation",
-                "--recorded",
-                "--json",
-            ],
+        checked_output(
+            as_syrox(Path::new(SRX))
+                .current_dir(workspace)
+                .args(["services", "status", "--installation"])
+                .arg(workspace.join("installation"))
+                .args(["--recorded", "--json"]),
             secret,
             "recorded Services state",
         ),
@@ -320,8 +330,8 @@ fn exercise(
     neighbor: &SystemdUnitName,
     secret: &[u8],
 ) {
-    success(
-        apply(workspace, &cases.working, None, secret),
+    require_successful_apply(
+        &apply(workspace, &cases.working, None, secret),
         "initial apply",
     );
     witnesses(&workspace.join("cwd"));
@@ -359,8 +369,8 @@ fn exercise(
         selection == recorded(workspace, secret),
         "failed preflight changed recorded state"
     );
-    success(
-        apply(
+    require_successful_apply(
+        &apply(
             workspace,
             &cases.empty,
             Some(&cases.working),
@@ -372,6 +382,25 @@ fn exercise(
     let mut budget = 256 * 1024 * 1024;
     scan_directory(workspace, secret, &mut budget);
     scan_directory(Path::new(UNITS), secret, &mut budget);
+}
+
+#[test]
+fn vm_fixture_supplies_absolute_execution_paths() {
+    let workspace = Path::new("/work/credential-fixture");
+    let command = apply_command(workspace, "candidate", None);
+    let args = command.get_args().collect::<Vec<_>>();
+    for (flag, path) in [
+        ("--installation", workspace.join("installation")),
+        ("--store", workspace.join("store")),
+        ("--cwd", workspace.join("cwd")),
+        ("--units", PathBuf::from(UNITS)),
+    ] {
+        let pair = args
+            .windows(2)
+            .find(|pair| pair[0] == flag)
+            .unwrap();
+        assert_eq!(Path::new(pair[1]), path);
+    }
 }
 
 #[test]
