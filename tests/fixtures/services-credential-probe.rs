@@ -1,6 +1,7 @@
 //! Static VM-only Services payload. Never reports credential contents.
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 fn sentinel(seed: &str) -> io::Result<Vec<u8>> {
@@ -34,7 +35,10 @@ fn reader(path: &str, seed: &str) -> io::Result<()> {
     File::open(path)?
         .take(128)
         .read_to_end(&mut bytes)?;
-    if bytes != sentinel(seed)? || OpenOptions::new().write(true).open(path).is_ok() {
+    if bytes != sentinel(seed)?
+        || OpenOptions::new().write(true).open(path).is_ok()
+        || fs::set_permissions(path, fs::Permissions::from_mode(0o600)).is_ok()
+    {
         return Err(io::Error::other(
             "credential differs or is writable",
         ));

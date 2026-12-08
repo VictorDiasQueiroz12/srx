@@ -207,9 +207,121 @@ fn apply(workspace: &Path, candidate: &str, expected: Option<&str>, secret: &[u8
     )
 }
 
-fn require_successful_apply(output: &Output, step: &str) {
+fn start_diagnostics(unit: &SystemdUnitName, secret: &[u8]) {
+    let status = checked_output(
+        Command::new("/usr/bin/systemctl").args([
+            "show",
+            "--property=ExecMainCode,ExecMainStatus,Result",
+            unit.as_str(),
+        ]),
+        secret,
+        "systemd start status",
+    );
+    for line in String::from_utf8_lossy(&status.stdout).lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if (matches!(key, "ExecMainCode" | "ExecMainStatus") && value.parse::<u32>().is_ok())
+            || (key == "Result"
+                && matches!(
+                    value,
+                    "success" | "resources" | "protocol" | "timeout" | "exit-code" | "signal"
+                ))
+        {
+            eprintln!("{key}={value}");
+        }
+    }
+    // Flush pending service messages before taking the bounded in-guest sample.
+    checked_output(
+        Command::new("/usr/bin/journalctl").arg("--sync"),
+        secret,
+        "flush start journal",
+    );
+    let journal = checked_output(
+        Command::new("/usr/bin/journalctl").args([
+            "--boot",
+            "--no-pager",
+            "--output=cat",
+            "--lines=50",
+            "--unit",
+            unit.as_str(),
+        ]),
+        secret,
+        "systemd start journal",
+    );
+    for stage in journal_stages(&String::from_utf8_lossy(&journal.stdout)) {
+        eprintln!("reader start: {stage}");
+    }
+}
+
+fn journal_stages(messages: &str) -> BTreeSet<&'static str> {
+    // Never copy journal messages to the run log; report only known stage labels.
+    const STAGES: &[(&str, &str)] = &[
+        ("step CREDENTIALS", "systemd credential setup"),
+        ("step NAMESPACE", "systemd mount namespace setup"),
+        (
+            "missing systemd credential directory",
+            "credential directory absent",
+        ),
+        (
+            "systemd credentials are missing, invalid, or oversized",
+            "credential capture",
+        ),
+        (
+            "validate runtime descriptors",
+            "runtime descriptor validation",
+        ),
+        (
+            "invalid or oversized systemd reply",
+            "systemd unit contract",
+        ),
+        ("systemd IPC failed", "systemd bus"),
+        (
+            "Services worker evidence failed",
+            "retained launch evidence",
+        ),
+        ("Services start denied", "launch admission denied"),
+        (
+            "managed namespace init failed",
+            "native namespace setup",
+        ),
+        (
+            "sandbox credential setup",
+            "sandbox credential setup",
+        ),
+        ("Services worker I/O failed", "launcher I/O"),
+        ("Permission denied", "permission denied"),
+        (
+            "Operation not permitted",
+            "operation not permitted",
+        ),
+        ("Invalid argument", "invalid argument"),
+        ("No such file or directory", "file not found"),
+        (
+            "credential directory not forwarded",
+            "payload credential environment",
+        ),
+        (
+            "unexpected credential argument path",
+            "payload credential path",
+        ),
+        (
+            "credential differs or is writable",
+            "payload credential content or mode",
+        ),
+    ];
+    STAGES
+        .iter()
+        .filter_map(|&(message, stage)| messages.contains(message).then_some(stage))
+        .collect()
+}
+
+fn require_successful_apply(output: &Output, step: &str, reader: &SystemdUnitName, secret: &[u8]) {
     // Partial applications report the failed resource stage on stdout as JSON.
     // Both streams have already passed the credential scan.
+    if !output.status.success() {
+        start_diagnostics(reader, secret);
+    }
     assert!(
         output.status.success(),
         "{step}: {}\n{}",
@@ -333,6 +445,8 @@ fn exercise(
     require_successful_apply(
         &apply(workspace, &cases.working, None, secret),
         "initial apply",
+        reader,
+        secret,
     );
     witnesses(&workspace.join("cwd"));
     let before = [
@@ -377,11 +491,26 @@ fn exercise(
             secret,
         ),
         "stop by applying empty generation",
+        reader,
+        secret,
     );
     verify_journal(reader, neighbor, secret);
     let mut budget = 256 * 1024 * 1024;
     scan_directory(workspace, secret, &mut budget);
     scan_directory(Path::new(UNITS), secret, &mut budget);
+}
+
+#[test]
+fn journal_diagnostics_report_labels_without_forwarding_messages() {
+    assert_eq!(
+        journal_stages(
+            "unknown payload output\nunit: Failed at step CREDENTIALS spawning /private/worker: Permission denied\n"
+        ),
+        BTreeSet::from([
+            "permission denied",
+            "systemd credential setup"
+        ])
+    );
 }
 
 #[test]
