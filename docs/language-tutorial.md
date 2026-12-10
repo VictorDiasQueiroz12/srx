@@ -29,10 +29,14 @@ srx project check .
 `main.srx` is the entry point. `outputs` declares what the project exposes;
 `ConfigText` is the bundled standard library's type for configuration text.
 `srx fmt FILE` prints the canonical source to stdout; `--check` instead fails
-if the file differs. Neither form edits the file. Pass `--write FILE` if you
+if the file differs. Neither form edits the file. With an srx built from this checkout (newer than the
+`v0.1.0` release), pass `--write FILE` if you
 want to replace a regular, singly linked working file with the formatted text.
 If the formatter cannot preserve permissions, `user.*` extended attributes,
-or the POSIX access ACL, it leaves the file untouched.
+or the POSIX access ACL, it leaves the file untouched. Replacement needs a Linux
+file lease. If another process holds the file open or the filesystem does not
+support leases, the command reports the error before replacing it. If another editor saves
+during replacement, check the reported conflict and recovery path before retrying.
 
 ## 2. Split the settings into a module
 
@@ -113,6 +117,8 @@ and assets that the plan uses; rerun it after intentional source edits.
 
 The catalog is another srx project. Check it out next to the example projects,
 so the `path:../srx-pkgs` input in each `main.srx` resolves:
+
+<!-- example: plan-catalog -->
 
 ```sh
 cd "$workspace"

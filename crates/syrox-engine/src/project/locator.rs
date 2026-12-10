@@ -2,12 +2,11 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 use syrox_lang::{
-    line_index::{LineIndex, PositionEncoding},
     source::{Source, Span},
     syntax::{ItemKind, ParsedSources, StringPart},
 };
 
-use super::CheckFailure;
+use super::{CheckFailure, InputSite};
 
 pub(super) struct InputLocator {
     pub(super) name: String,
@@ -19,8 +18,8 @@ pub(super) struct InputLocator {
 }
 
 impl InputLocator {
-    pub(super) fn site(&self, source: &Source) -> String {
-        input_site(source, self.span)
+    pub(super) fn site(&self, source: &Source) -> InputSite {
+        InputSite::new(source, self.span)
     }
 
     pub(super) fn directory_error(
@@ -39,23 +38,6 @@ impl InputLocator {
         } else {
             error
         }
-    }
-}
-
-fn input_site(source: &Source, span: Span) -> String {
-    let lines = LineIndex::new(source);
-    let start = lines.position(span.start(), PositionEncoding::Utf8);
-    let end = lines.position(span.end(), PositionEncoding::Utf8);
-    match (start, end) {
-        (Some(start), Some(end)) => format!(
-            "{}:{}:{}-{}:{}",
-            source.name(),
-            start.line + 1,
-            start.character + 1,
-            end.line + 1,
-            end.character + 1
-        ),
-        _ => source.name().to_owned(),
     }
 }
 
@@ -82,7 +64,7 @@ pub(super) fn root_input_locators(
             }
             let locator = decode_plain_string(&input.value).ok_or_else(|| {
                 CheckFailure::UnsupportedLocator {
-                    site: input_site(source, input.value.span),
+                    site: InputSite::new(source, input.value.span),
                     name: input.name.text.clone(),
                     locator: input.value.source.clone(),
                 }
@@ -109,7 +91,7 @@ pub(super) fn root_input_locators(
                     (relative, true, false)
                 } else {
                     return Err(CheckFailure::UnsupportedLocator {
-                        site: input_site(source, input.value.span),
+                        site: InputSite::new(source, input.value.span),
                         name: input.name.text.clone(),
                         locator,
                     });

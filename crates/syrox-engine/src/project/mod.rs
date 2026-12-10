@@ -20,6 +20,8 @@ mod evaluation;
 #[cfg(target_os = "linux")]
 pub use evaluation::{LockedProject, ProjectEvaluation, open_locked_project_with};
 mod editor;
+mod input_site;
+pub use input_site::InputSite;
 #[cfg(target_os = "linux")]
 mod loader;
 #[cfg(target_os = "linux")]
@@ -493,7 +495,7 @@ pub enum CheckFailure {
         "{site}: input `{name}` has unsupported locator `{locator}`; use a literal starting with path:, modules: or github:"
     )]
     UnsupportedLocator {
-        site: String,
+        site: InputSite,
         name: String,
         locator: String,
     },
@@ -501,7 +503,7 @@ pub enum CheckFailure {
         "{site}: input `{name}` directory does not exist: {path}; update the locator or check out the input at that path"
     )]
     MissingInputDirectory {
-        site: String,
+        site: InputSite,
         name: String,
         path: PathBuf,
     },
@@ -522,13 +524,13 @@ pub enum CheckFailure {
         "{site}: child project {path} has no {name}; run `srx project lock` in the child project first"
     )]
     MissingChildLock {
-        site: String,
+        site: InputSite,
         path: PathBuf,
         name: &'static str,
     },
     #[error("{site}: child project {path} lock could not be verified: {reason}")]
     InvalidChildLock {
-        site: String,
+        site: InputSite,
         path: PathBuf,
         reason: String,
     },
