@@ -1,10 +1,17 @@
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata, OpenOptions, Permissions};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
+use rustix::fs::{CWD, RenameFlags, renameat_with};
 use syrox_lang::{
     MAX_SOURCE_BYTES, formatter::FormatError, formatter::format_source, source::Source,
 };
@@ -72,7 +79,8 @@ fn execute_source(arguments: &Arguments) -> Result<bool, String> {
         }
     } else if let Some(target) = target {
         if text != formatted {
-            target.replace(formatted.as_bytes())?;
+            let staged = target.stage(formatted.as_bytes())?;
+            target.publish(staged, &text)?;
         }
     } else {
         io::stdout()
@@ -127,6 +135,57 @@ struct WriteTarget {
     original: Metadata,
 }
 
+struct WriteLease<'a> {
+    file: &'a File,
+    signal: signal_hook::SigId,
+    interrupted: Arc<AtomicBool>,
+}
+
+impl<'a> WriteLease<'a> {
+    fn acquire(file: &'a File) -> io::Result<Self> {
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let signal = signal_hook::flag::register(libc::SIGIO, Arc::clone(&interrupted))?;
+        if let Err(error) = lease_command(file, libc::F_SETLEASE, libc::F_WRLCK) {
+            signal_hook::low_level::unregister(signal);
+            return Err(error);
+        }
+        Ok(Self {
+            file,
+            signal,
+            interrupted,
+        })
+    }
+
+    fn unbroken(&self) -> bool {
+        !self.interrupted.load(Ordering::SeqCst)
+            && matches!(
+                lease_command(self.file, libc::F_GETLEASE, 0),
+                Ok(libc::F_WRLCK)
+            )
+    }
+}
+
+impl Drop for WriteLease<'_> {
+    fn drop(&mut self) {
+        let _ = lease_command(self.file, libc::F_SETLEASE, libc::F_UNLCK);
+        signal_hook::low_level::unregister(self.signal);
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "Linux file leases use the integer form of fcntl"
+)]
+fn lease_command(file: &File, command: i32, lock: i32) -> io::Result<i32> {
+    // SAFETY: the File owns a live descriptor and these commands take an integer.
+    let result = unsafe { libc::fcntl(file.as_raw_fd(), command, lock) };
+    if result == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(result)
+    }
+}
+
 impl WriteTarget {
     fn open(path: &Path) -> Result<Self, String> {
         if path == Path::new("-") {
@@ -162,13 +221,15 @@ impl WriteTarget {
         })
     }
 
-    fn replace(&self, bytes: &[u8]) -> Result<(), String> {
+    fn stage(&self, bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
         let parent = self
             .path
             .parent()
             .expect("target is relative to the retained directory");
-        let mut staged =
-            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+        let mut staged = tempfile::Builder::new()
+            .prefix(".srx-fmt-")
+            .tempfile_in(parent)
+            .map_err(|error| error.to_string())?;
         let metadata = staged
             .as_file()
             .metadata()
@@ -210,24 +271,133 @@ impl WriteTarget {
         ) {
             return Err("source changed while formatting; retry".into());
         }
-        staged
-            .persist(&self.path)
-            .map_err(|error| error.error.to_string())?;
-        Ok(())
+        Ok(staged)
+    }
+
+    fn publish(
+        &self,
+        mut staged: tempfile::NamedTempFile,
+        original_text: &str,
+    ) -> Result<(), String> {
+        // A writer holding the old inode could otherwise save after verification
+        // and lose those bytes when the last name of that inode is removed.
+        let lease = WriteLease::acquire(&self.file).map_err(|error| {
+            format!("cannot acquire an exclusive lease to format this file: {error}")
+        })?;
+        // An exchange retains the entry actually displaced at the commit point.
+        // Plain rename would unlink a save made after stage() checked the name.
+        let swap = |other: &Path| renameat_with(CWD, other, CWD, &self.path, RenameFlags::EXCHANGE);
+        swap(staged.path()).map_err(|error| format!("cannot exchange formatted file: {error}"))?;
+        staged.disable_cleanup(true);
+
+        let reason = match self.verify_displaced(&staged, original_text) {
+            Ok(true) if lease.unbroken() => {
+                // The formatted file is already visible. A cleanup failure must
+                // identify the previous version after our directory fd closes.
+                return std::fs::remove_file(staged.path()).map_err(|error| {
+                    format!(
+                        "formatted file was published, but could not remove the previous version at {}: {error}",
+                        recovery_path(staged.path()).display()
+                    )
+                });
+            }
+            Ok(_) => "source changed or was opened while formatting".to_owned(),
+            Err(error) => format!("cannot verify the displaced source: {error}"),
+        };
+
+        // Restore the concurrent save if our formatted file is still there.
+        // Keep both entries on every conflict: even a third save between this
+        // observation and the second exchange remains recoverable.
+        let ours = staged.as_file().metadata();
+        let visible = self.path.symlink_metadata();
+        let restored = matches!((ours, visible), (Ok(a), Ok(b)) if
+            (a.dev(), a.ino()) == (b.dev(), b.ino()))
+            && swap(staged.path()).is_ok();
+        let outcome = if restored {
+            "restored the displaced file"
+        } else {
+            "kept the current destination"
+        };
+        Err(format!(
+            "{reason}; {outcome}; additional version at {}",
+            recovery_path(staged.path()).display()
+        ))
+    }
+
+    fn verify_displaced(
+        &self,
+        staged: &tempfile::NamedTempFile,
+        original_text: &str,
+    ) -> Result<bool, String> {
+        // Rename changes ctime. Check the identity, remaining metadata and bytes
+        // of the displaced file, including saves that preserve length and mtime.
+        let old = staged
+            .path()
+            .symlink_metadata()
+            .map_err(|e| e.to_string())?;
+        let original = &self.original;
+        if (old.dev(), old.ino()) != (original.dev(), original.ino())
+            || old.nlink() != 1
+            || old.mode() != original.mode()
+            || (old.uid(), old.gid()) != (original.uid(), original.gid())
+            || old.len() != original.len()
+            || (old.mtime(), old.mtime_nsec()) != (original.mtime(), original.mtime_nsec())
+        {
+            return Ok(false);
+        }
+        let mut source = &self.file;
+        source
+            .rewind()
+            .map_err(|error| error.to_string())?;
+        Ok(read_source(source)? == original_text
+            && same_extended_metadata(source, staged.as_file())
+                .map_err(|error| error.to_string())?)
     }
 }
 
-fn preserve_metadata(source: &File, staged: &File, permissions: Permissions) -> io::Result<()> {
-    for name in source.list_xattr()? {
-        if name.as_encoded_bytes().starts_with(b"user.") {
-            let value = source.get_xattr(&name)?.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "an extended attribute disappeared while formatting",
-                )
-            })?;
-            staged.set_xattr(&name, &value)?;
+fn recovery_path(staged: &Path) -> PathBuf {
+    let parent = staged.parent().expect("staged file has a parent");
+    std::fs::read_link(parent)
+        .unwrap_or_else(|_| parent.to_owned())
+        .join(
+            staged
+                .file_name()
+                .expect("staged file has a name"),
+        )
+}
+
+fn user_attribute_names(file: &File) -> io::Result<BTreeSet<OsString>> {
+    Ok(file
+        .list_xattr()?
+        .filter(|name| name.as_encoded_bytes().starts_with(b"user."))
+        .collect())
+}
+
+fn user_attribute(file: &File, name: &OsStr) -> io::Result<Vec<u8>> {
+    file.get_xattr(name)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "an extended attribute disappeared while formatting",
+        )
+    })
+}
+
+fn same_extended_metadata(source: &File, staged: &File) -> io::Result<bool> {
+    let names = user_attribute_names(source)?;
+    if names != user_attribute_names(staged)? || access_acl(source)? != access_acl(staged)? {
+        return Ok(false);
+    }
+    for name in names {
+        if user_attribute(source, &name)? != user_attribute(staged, &name)? {
+            return Ok(false);
         }
+    }
+    Ok(true)
+}
+
+fn preserve_metadata(source: &File, staged: &File, permissions: Permissions) -> io::Result<()> {
+    for name in user_attribute_names(source)? {
+        staged.set_xattr(&name, &user_attribute(source, &name)?)?;
     }
     // Setting the access ACL also sets the corresponding mode bits on Linux.
     if let Some(acl) = access_acl(source)? {
@@ -245,5 +415,67 @@ fn access_acl(file: &File) -> io::Result<Option<Vec<u8>>> {
         // Some filesystems support user attributes without POSIX ACLs.
         Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(None),
         result => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writer_with_an_open_descriptor_keeps_the_named_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.srx");
+        std::fs::write(&path, "fn first(){}").unwrap();
+        let target = WriteTarget::open(&path).unwrap();
+        let staged = target.stage(b"fn first() {}\n").unwrap();
+        let mut editor = OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(target.publish(staged, "fn first(){}").is_err());
+        editor.write_all(b"fn other(){}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"fn other(){}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn publish_preserves_a_save_after_the_final_metadata_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.srx");
+        let before = "fn first(){}";
+        for atomic_save in [true, false] {
+            std::fs::write(&path, before).unwrap();
+            let target = WriteTarget::open(&path).unwrap();
+            let staged = target.stage(b"fn first() {}\n").unwrap();
+            let recovery = recovery_path(staged.path());
+            let newer = "fn other(){}";
+            if atomic_save {
+                let save = dir.path().join("editor-save");
+                std::fs::write(&save, newer).unwrap();
+                std::fs::rename(save, &path).unwrap();
+            } else {
+                std::fs::write(&path, newer).unwrap();
+                target
+                    .file
+                    .set_modified(target.original.modified().unwrap())
+                    .unwrap();
+            }
+            let error = target.publish(staged, before).unwrap_err();
+            assert!(
+                error.contains("restored the displaced file"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+            drop(target);
+            assert!(
+                error.contains(recovery.to_str().unwrap()),
+                "{error}"
+            );
+            assert_eq!(
+                std::fs::read(recovery).unwrap(),
+                b"fn first() {}\n"
+            );
+        }
     }
 }
