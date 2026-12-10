@@ -51,16 +51,31 @@ fn as_syrox(binary: &Path) -> Command {
     command
 }
 
+fn contains_marker(bytes: &[u8], marker: &[u8]) -> bool {
+    assert!(!marker.is_empty());
+    bytes
+        .windows(marker.len())
+        .any(|window| window == marker)
+}
+
 fn check_bytes(bytes: &[u8], secret: &[u8], surface: &str) {
     // The printable prefix also detects escaped or lossy output of the
     // binary test credential, without emitting the bytes when an audit fails.
     let marker = secret.split(|byte| *byte == 0).next().unwrap();
-    assert!(!marker.is_empty());
     assert!(
-        !bytes
-            .windows(marker.len())
-            .any(|chunk| chunk == marker),
+        !contains_marker(bytes, marker),
         "synthetic credential escaped into {surface}"
+    );
+}
+
+#[test]
+#[should_panic(expected = "synthetic credential escaped into journal")]
+fn journal_audit_rejects_a_credential_in_a_binary_field() {
+    let secret = b"synthetic-marker\0\xff\n";
+    check_bytes(
+        b"\xffprefix synthetic-marker\0\xff\n",
+        secret,
+        "journal",
     );
 }
 
@@ -415,21 +430,25 @@ fn verify_journal(reader: &SystemdUnitName, neighbor: &SystemdUnitName, secret: 
         (reader, "service-credential-reader-confirmed"),
         (neighbor, "service-credential-neighbor-confirmed"),
     ] {
-        let bytes = success(
-            checked_output(
-                Command::new("/usr/bin/journalctl").args([
-                    "--boot",
-                    "--no-pager",
-                    "--unit",
-                    unit.as_str(),
-                ]),
-                secret,
-                "systemd journal",
-            ),
+        // Export keeps binary MESSAGE fields intact. Inspect the bytes in the
+        // guest and keep journal output out of assertion diagnostics.
+        let journal = checked_output(
+            Command::new("/usr/bin/journalctl").args([
+                "--boot",
+                "--no-pager",
+                "--output=export",
+                "--unit",
+                unit.as_str(),
+            ]),
+            secret,
             "systemd journal",
         );
         assert!(
-            String::from_utf8_lossy(&bytes).contains(marker),
+            journal.status.success(),
+            "unit journal export failed"
+        );
+        assert!(
+            contains_marker(&journal.stdout, marker.as_bytes()),
             "witness missing from journal"
         );
     }
