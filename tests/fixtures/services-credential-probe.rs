@@ -43,7 +43,8 @@ fn reader(path: &str, seed: &str) -> io::Result<()> {
             "credential differs or is writable",
         ));
     }
-    println!("service-credential-reader-confirmed");
+    // The journal audit must find this harmless witness even in a binary MESSAGE.
+    io::stdout().write_all(b"\xffservice-credential-reader-confirmed\n")?;
     fs::write("reader-ok", b"verified")
 }
 
