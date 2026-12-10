@@ -138,7 +138,10 @@ srx catalog authorize-artifacts ./srx-pkgs --release .srx/evidence/manifest.json
 cmp .srx/evidence/artifacts.json .srx/authority/artifacts.json
 ```
 
-The export directory must not already exist. To use it directly on disk, put
+After an interruption, rerun the same command. With `--cache-output`, it verifies
+the release again and reuses existing outputs only if the descriptor bytes and
+the complete cache inventory match the authorized export. Without
+`--cache-output`, an existing descriptor is a collision. To use the cache on disk, put
 `cache-directory = "/absolute/path/.srx/cache"` in `[artifacts]`, with `descriptor`
 and `[artifacts.publisher].signature` pointing into `.srx/authority` (not the
 evidence directory containing the bundles). Follow the project and build
@@ -234,7 +237,7 @@ reuse. `build --dry-run` checks authorization without contacting the cache.
 | Policy | Behavior |
 | --- | --- |
 | `compile` | Default. Use the existing build and action-cache path. |
-| `prefer` | Import an exact authorized artifact when available; compile on a missing or untrusted authorization or when an HTTPS substitute is missing or refused. |
+| `prefer` | Import an exact authorized artifact when available. Compile when no entry matches, a publisher authorization is missing or untrusted, or an HTTPS substitute is missing or refused. With only a descriptor SHA-256 configured, a missing descriptor file stops the build. |
 | `require` | Require a matching authorized artifact via the Store, a local bundle, a cache directory or an HTTPS cache; fail without compiling otherwise. |
 
 Both importing policies require an absolute descriptor path and either its
