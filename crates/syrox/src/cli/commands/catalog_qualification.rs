@@ -527,6 +527,8 @@ fn check_https_response(bytes: &[u8], gzip: bool, expected: &str) -> Result<()> 
         if decoded != expected.as_bytes() {
             return Err("HTTPS qualification decoded response differs".into());
         }
+    } else if encoding.is_some_and(|value| !value.eq_ignore_ascii_case("identity")) {
+        return Err("unexpected HTTPS content encoding".into());
     } else if body != expected.as_bytes() {
         return Err("HTTPS qualification response differs".into());
     }
@@ -775,6 +777,8 @@ mod https_tests {
             ("Content-Length : 6", false),
             ("Content-Length: 5\r\nContent-Length: 5", false),
             ("Transfer-Encoding: chunked", false),
+            ("Content-Encoding: identity", true),
+            ("Content-Encoding: gzip", false),
         ] {
             let response = format!("HTTP/1.0 200 OK\r\n{header}\r\n\r\nready");
             assert_eq!(
