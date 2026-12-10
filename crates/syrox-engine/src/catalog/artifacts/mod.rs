@@ -22,7 +22,9 @@ mod cache;
 mod export;
 mod publisher;
 mod selection;
-pub use authorize::{authorize_artifacts, authorize_artifacts_for_cache};
+pub use authorize::{
+    authorize_artifacts, authorize_artifacts_for_cache, write_authorized_artifacts,
+};
 pub use publisher::sign_artifacts;
 pub(crate) use selection::ArtifactSelection;
 #[cfg(test)]
@@ -206,10 +208,11 @@ fn open_file(path: &Path) -> Result<File, ArtifactError> {
     Ok(file)
 }
 fn read_file(path: &Path, maximum: u64) -> Result<Vec<u8>, ArtifactError> {
+    read_bounded(&open_file(path)?, maximum)
+}
+fn read_bounded(file: &File, maximum: u64) -> Result<Vec<u8>, ArtifactError> {
     let mut bytes = Vec::new();
-    open_file(path)?
-        .take(maximum + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(maximum + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > maximum {
         return Err(invalid("artifact input exceeds byte limit"));
     }
@@ -221,8 +224,26 @@ fn verify_bundle(
     cancel: &Cancellation,
 ) -> Result<File, ArtifactError> {
     let mut file = open_file(path)?;
-    if file.metadata()?.len() > crate::bundle::MAX_BUNDLE_BYTES {
-        return Err(invalid("bundle exceeds byte limit"));
+    verify_file_digest(
+        &mut file,
+        expected,
+        crate::bundle::MAX_BUNDLE_BYTES,
+        "bundle",
+        cancel,
+    )?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(file)
+}
+
+fn verify_file_digest(
+    file: &mut File,
+    expected: ContentDigest,
+    limit: u64,
+    kind: &str,
+    cancel: &Cancellation,
+) -> Result<(), ArtifactError> {
+    if file.metadata()?.len() > limit {
+        return Err(invalid(format!("{kind} exceeds byte limit")));
     }
     let mut digest = Sha256::new();
     let mut bytes = vec![0; 64 * 1024];
@@ -234,18 +255,17 @@ fn verify_bundle(
             break;
         }
         total += count as u64;
-        if total > crate::bundle::MAX_BUNDLE_BYTES {
-            return Err(invalid("bundle grew beyond byte limit"));
+        if total > limit {
+            return Err(invalid(format!("{kind} grew beyond byte limit")));
         }
         digest.update(&bytes[..count]);
     }
     if ContentDigest::from_sha256_hash(digest.finalize().into()) != expected {
-        return Err(invalid(
-            "bundle content differs from authorized digest",
-        ));
+        return Err(invalid(format!(
+            "{kind} content differs from authorized digest"
+        )));
     }
-    file.seek(SeekFrom::Start(0))?;
-    Ok(file)
+    Ok(())
 }
 
 /// The encoding excludes graph-local node names, but includes authenticated source

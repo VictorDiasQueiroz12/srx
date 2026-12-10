@@ -2,7 +2,7 @@
 use super::{
     ArtifactError,
     cache::{OBJECT_DIRECTORY, RESULT_DIRECTORY},
-    check, invalid,
+    check, invalid, verify_file_digest,
 };
 use crate::{
     cancellation::{Cancellation, cancellation_io},
@@ -14,7 +14,7 @@ use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeSet,
     fs::{self, File},
-    io::{Read as _, Write as _},
+    io::{ErrorKind, Read as _, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -133,7 +133,73 @@ impl CacheExport {
         Ok(())
     }
 
-    pub(super) fn publish(self) -> Result<(), ArtifactError> {
+    pub(super) fn publish_or_verify(
+        &self,
+        descriptor: &Path,
+        cancellation: &Cancellation,
+    ) -> Result<(), ArtifactError> {
+        if self.destination.file_name() == descriptor.file_name()
+            && self
+                .destination
+                .with_file_name(".")
+                .canonicalize()?
+                == descriptor.with_file_name(".").canonicalize()?
+        {
+            return Err(invalid(
+                "descriptor and cache require distinct outputs",
+            ));
+        }
+        match self.publish() {
+            Err(ArtifactError::Io(err)) if err.kind() == ErrorKind::AlreadyExists => {}
+            result => return result,
+        }
+
+        // Authenticate the complete existing inventory through pinned directory
+        // handles. A digest filename alone says nothing about the file's bytes.
+        let parent = fd::tree::Directory::from_fd(self.parent.fd())?;
+        let root = parent.child(
+            self.destination
+                .file_name()
+                .ok_or_else(|| invalid("invalid cache output name"))?,
+        )?;
+        root.entries(2)?;
+        for (name, expected, limit) in [
+            (
+                "results",
+                &self.manifests,
+                crate::result::MAX_RESULT_MANIFEST_BYTES,
+            ),
+            (
+                "objects",
+                &self.objects,
+                crate::build::MAX_OUTPUT_BYTES,
+            ),
+        ] {
+            let directory = root.child(name.as_ref())?;
+            directory.entries(1)?;
+            let shard = directory.child("sha256".as_ref())?;
+            shard.entries(expected.len())?;
+            for digest in expected {
+                check(cancellation)?;
+                let mut file = shard.read_file(digest.to_string().as_ref())?;
+                verify_file_digest(
+                    &mut file,
+                    *digest,
+                    limit,
+                    "cache file",
+                    cancellation,
+                )?;
+                file.sync_all()?;
+            }
+            fd::sync_directory(shard.as_fd())?;
+            fd::sync_directory(directory.as_fd())?;
+        }
+        fd::sync_directory(root.as_fd())?;
+        fd::sync_directory(self.parent.fd())?;
+        Ok(())
+    }
+
+    pub(super) fn publish(&self) -> Result<(), ArtifactError> {
         let staged = fd::open_top_directory(self.stage.path()).map_err(|error| {
             invalid(format!(
                 "cannot open staged cache export: {error:?}"

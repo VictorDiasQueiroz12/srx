@@ -5,7 +5,7 @@ use std::io::Write as _;
 use syrox_engine::{
     catalog::{
         Catalog, CatalogError, CatalogLock, LOCK_FILE,
-        artifacts::{authorize_artifacts, authorize_artifacts_for_cache, sign_artifacts},
+        artifacts::{sign_artifacts, write_authorized_artifacts},
     },
     project::{
         CheckConfiguration, check_path_with, check_project_lock_with, lock_project_with,
@@ -67,29 +67,19 @@ pub(super) fn execute(
             return Err("write the descriptor beside its bundles in --evidence".into());
         }
         let cancellation = syrox_engine::cancellation::Cancellation::default();
-        let descriptor = if let Some(cache_output) = cache_output {
-            authorize_artifacts_for_cache(
-                &path,
-                &release,
-                &evidence,
-                checks,
-                &cancellation,
-                &cache_output,
-            )?
-        } else {
-            authorize_artifacts(&path, &release, &evidence, checks, &cancellation)?
-        };
-        let bytes = descriptor.encode()?;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&output)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
+        let digest = write_authorized_artifacts(
+            &path,
+            &release,
+            &evidence,
+            checks,
+            &cancellation,
+            &output,
+            cache_output.as_deref(),
+        )?;
         return Ok(format!(
             "authorized local artifact descriptor {}\nsha256 {}\nReview and pin this descriptor in [artifacts] before use.",
             output.display(),
-            syrox_engine::store::ContentDigest::sha256(&bytes)
+            digest
         ));
     }
     if let Command::Generate {
