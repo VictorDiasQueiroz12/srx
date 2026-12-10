@@ -2,7 +2,7 @@ use super::{
     Catalog, CatalogError, Channel, INDEX_FILE,
     files::{bounded_file, invalid},
     model::MAX_BYTES,
-    provenance::{download, verify_signature},
+    provenance::{Download, verify_signature},
 };
 use crate::store::ContentDigest;
 use std::{collections::BTreeMap, fs, io::Write as _, path::Path};
@@ -56,7 +56,8 @@ impl Catalog {
             if channel.signing_key.is_none() {
                 continue;
             }
-            let bytes = download(&channel.releases, MAX_BYTES, channel)
+            let bytes = Download::Feed
+                .fetch(&channel.releases, MAX_BYTES, channel)
                 .map_err(|error| invalid(format!("{} release feed: {error}", channel.name)))?;
             let html =
                 std::str::from_utf8(&bytes).map_err(|_| invalid("release feed is not UTF-8"))?;
@@ -132,13 +133,13 @@ impl Catalog {
                 "source and signature URLs must be version-specific",
             ));
         }
-        let bytes = download(&source_url, first.source_maximum_bytes, channel)?;
+        let bytes = Download::Asset.fetch(&source_url, first.source_maximum_bytes, channel)?;
         let hash = ContentDigest::sha256(&bytes).to_string();
         verify_signature(
             root,
             channel,
             &bytes,
-            &download(&signature_url, 64 * 1024, channel)?,
+            &Download::Asset.fetch(&signature_url, 64 * 1024, channel)?,
         )?;
         let signature_url = Some(signature_url);
         if self.schema == 2 {

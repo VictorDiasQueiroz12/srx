@@ -484,14 +484,40 @@ fn check_https_response(bytes: &[u8], gzip: bool, expected: &str) -> Result<()> 
         return Err("HTTPS qualification requires HTTP 200".into());
     }
     let body = &bytes[header_end + 4..];
-    if gzip {
-        if !headers
-            .filter_map(|header| header.split_once(':'))
-            .any(|(name, value)| {
-                name.eq_ignore_ascii_case("content-encoding")
-                    && value.trim().eq_ignore_ascii_case("gzip")
-            })
+    let mut content_length = None;
+    let mut encoding = None;
+    for header in headers {
+        let (name, value) = header
+            .split_once(':')
+            .ok_or("invalid HTTPS response header")?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
         {
+            return Err("invalid HTTPS response header name".into());
+        }
+        let value = value.trim_matches([' ', '\t']);
+        if name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some()
+                || value.is_empty()
+                || !value.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err("invalid HTTPS Content-Length".into());
+            }
+            content_length = Some(value.parse::<usize>()?);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err("unsupported HTTPS transfer encoding".into());
+        } else if name.eq_ignore_ascii_case("content-encoding") && encoding.replace(value).is_some()
+        {
+            return Err("ambiguous HTTPS content encoding".into());
+        }
+    }
+    if content_length.is_some_and(|length| length != body.len()) {
+        return Err("HTTPS response differs from its Content-Length".into());
+    }
+    if gzip {
+        if !encoding.is_some_and(|value| value.eq_ignore_ascii_case("gzip")) {
             return Err("HTTPS qualification response is not gzip-encoded".into());
         }
         let mut decoded = Vec::new();
@@ -725,13 +751,37 @@ mod https_tests {
             )
             .is_err()
         );
-        let mut response = b"HTTP/1.1 200 OK\r\nContent-Encoding: GZip\r\n\r\n".to_vec();
-        let mut encoder = flate2::write::GzEncoder::new(&mut response, flate2::Compression::fast());
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder.write_all(body.as_bytes()).unwrap();
-        encoder.finish().unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: GZip\r\nContent-Length: {}\r\n\r\n",
+            compressed.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(&compressed);
         assert!(check_https_response(&response, true, body).is_ok());
         response.pop();
         assert!(check_https_response(&response, true, body).is_err());
+    }
+
+    #[test]
+    fn https_response_checks_the_declared_wire_length() {
+        for (header, accepted) in [
+            ("Content-Length: 5", true),
+            ("content-length: 6", false),
+            ("Content-Length: 4", false),
+            ("Content-Length: +5", false),
+            ("Content-Length : 6", false),
+            ("Content-Length: 5\r\nContent-Length: 5", false),
+            ("Transfer-Encoding: chunked", false),
+        ] {
+            let response = format!("HTTP/1.0 200 OK\r\n{header}\r\n\r\nready");
+            assert_eq!(
+                check_https_response(response.as_bytes(), false, "ready").is_ok(),
+                accepted
+            );
+        }
     }
 
     #[test]
