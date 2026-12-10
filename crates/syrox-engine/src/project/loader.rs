@@ -783,7 +783,7 @@ fn hash_asset(
 fn verify_child_lock(
     project: &LoadedProject,
     expected: &crate::project::lock::LockManifest,
-    site: impl Fn() -> String,
+    site: impl Fn() -> super::InputSite,
 ) -> Result<crate::project::lock::LockManifest, CheckFailure> {
     let path = project.path();
     let invalid = |reason: String| CheckFailure::InvalidChildLock {
