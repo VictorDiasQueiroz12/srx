@@ -15,6 +15,7 @@ use std::{
     fs,
     io::{BufRead as _, BufReader, Write as _},
     net::TcpListener,
+    os::unix::fs::{MetadataExt as _, symlink},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::Arc,
@@ -61,7 +62,7 @@ fn digest_file(path: &Path) -> ContentDigest {
     ContentDigest::sha256(&fs::read(path).unwrap())
 }
 
-fn export_fixture(project: &Path, catalog: &Path) -> (ContentDigest, ContentDigest) {
+fn qualified_fixture(project: &Path, catalog: &Path) -> (ContentDigest, ContentDigest) {
     fs::create_dir_all(catalog.join("recipes")).unwrap();
     fs::write(
         catalog.join("main.srx"),
@@ -154,29 +155,181 @@ fn export_fixture(project: &Path, catalog: &Path) -> (ContentDigest, ContentDige
         .to_string(),
     )
     .unwrap();
-    success(
-        srx(project)
-            .args(["catalog", "authorize-artifacts"])
-            .arg(catalog)
-            .args([
-                "--release",
-                ".srx/evidence/manifest.json",
-                "--evidence",
-                ".srx/evidence",
-                "--output",
-                ".srx/evidence/artifacts.json",
-                "--cache-output",
-                ".srx/cache",
-            ])
-            .output()
-            .unwrap(),
-    );
-    fs::rename(
-        release.join("artifacts.json"),
-        project.join(".srx/artifacts.json"),
-    )
-    .unwrap();
     (pin, artifact)
+}
+
+fn authorize(project: &Path, catalog: &Path, with_cache: bool) -> Command {
+    let mut command = srx(project);
+    command
+        .args(["catalog", "authorize-artifacts"])
+        .arg(catalog)
+        .args([
+            "--release",
+            ".srx/evidence/manifest.json",
+            "--evidence",
+            ".srx/evidence",
+            "--output",
+            ".srx/evidence/artifacts.json",
+        ]);
+    if with_cache {
+        command.args(["--cache-output", ".srx/cache"]);
+    }
+    command
+}
+
+#[test]
+fn authorize_artifacts_recovers_partial_and_concurrent_publications() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let catalog = project.join("catalog");
+    let (pin, _) = qualified_fixture(project, &catalog);
+    let run = |with_cache| {
+        authorize(project, &catalog, with_cache)
+            .output()
+            .unwrap()
+    };
+    let descriptor = project.join(".srx/evidence/artifacts.json");
+    let cache = project.join(".srx/cache");
+    let manifest = cache.join("results/sha256").join(pin.to_string());
+
+    // A descriptor published before the cache is reusable only in paired mode.
+    success(run(false));
+    let bytes = fs::read(&descriptor).unwrap();
+    let inode = fs::metadata(&descriptor).unwrap().ino();
+    refusal(run(false), "exists");
+    let first = thread::spawn({
+        let mut command = authorize(project, &catalog, true);
+        move || command.output().unwrap()
+    });
+    let output = success(run(true));
+    assert_eq!(success(first.join().unwrap()), output);
+    assert_eq!(fs::metadata(&descriptor).unwrap().ino(), inode);
+    assert_eq!(digest_file(&manifest), pin);
+
+    // A crash after the cache rename leaves only the complete cache.
+    let cache_inode = fs::metadata(&cache).unwrap().ino();
+    fs::remove_file(&descriptor).unwrap();
+    assert_eq!(success(run(true)), output);
+    assert_eq!(fs::read(&descriptor).unwrap(), bytes);
+    let recovered_inode = fs::metadata(&descriptor).unwrap().ino();
+    assert_eq!(success(run(true)), output);
+    assert_eq!(
+        fs::metadata(&descriptor).unwrap().ino(),
+        recovered_inode
+    );
+    assert_eq!(fs::metadata(&cache).unwrap().ino(), cache_inode);
+    assert_eq!(digest_file(&manifest), pin);
+}
+
+#[test]
+fn authorize_artifacts_refuses_divergent_or_nonregular_descriptor() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let catalog = project.join("catalog");
+    qualified_fixture(project, &catalog);
+    let run = |with_cache| {
+        authorize(project, &catalog, with_cache)
+            .output()
+            .unwrap()
+    };
+    let descriptor = project.join(".srx/evidence/artifacts.json");
+    let cache = project.join(".srx/cache");
+    success(run(false));
+    let original = descriptor.with_extension("saved");
+    fs::rename(&descriptor, &original).unwrap();
+    symlink(&original, &descriptor).unwrap();
+    refusal(run(true), "symlink");
+    assert_eq!(fs::read_link(&descriptor).unwrap(), original);
+    assert!(!cache.exists());
+    fs::remove_file(&descriptor).unwrap();
+    fs::create_dir(&descriptor).unwrap();
+    refusal(run(true), "regular file");
+    fs::remove_dir(&descriptor).unwrap();
+    fs::write(&descriptor, b"previous descriptor").unwrap();
+    refusal(run(true), "differs");
+    assert_eq!(
+        fs::read(&descriptor).unwrap(),
+        b"previous descriptor"
+    );
+    assert!(!cache.exists());
+
+    fs::remove_file(&descriptor).unwrap();
+    success(run(true));
+    let inode = fs::metadata(&cache).unwrap().ino();
+    fs::write(&descriptor, b"concurrent writer").unwrap();
+    refusal(run(true), "differs");
+    assert_eq!(
+        fs::read(&descriptor).unwrap(),
+        b"concurrent writer"
+    );
+    assert_eq!(fs::metadata(&cache).unwrap().ino(), inode);
+}
+
+#[test]
+fn authorize_artifacts_reauthenticates_cache_and_evidence_on_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let catalog = project.join("catalog");
+    let (pin, artifact) = qualified_fixture(project, &catalog);
+    let run = || {
+        authorize(project, &catalog, true)
+            .output()
+            .unwrap()
+    };
+    let descriptor = project.join(".srx/evidence/artifacts.json");
+    let cache = project.join(".srx/cache");
+    fs::create_dir(&cache).unwrap();
+    assert!(!run().status.success());
+    assert!(!descriptor.exists());
+    fs::remove_dir(&cache).unwrap();
+    success(run());
+    let bytes = fs::read(&descriptor).unwrap();
+    for file in [
+        cache.join("results/sha256").join(pin.to_string()),
+        cache
+            .join("objects/sha256")
+            .join(artifact.to_string()),
+    ] {
+        let original = fs::read(&file).unwrap();
+        let mut corrupt = original.clone();
+        corrupt[0] ^= 1;
+        fs::write(&file, &corrupt).unwrap();
+        refusal(run(), "cache file content differs");
+        assert_eq!(fs::read(&file).unwrap(), corrupt);
+        assert_eq!(fs::read(&descriptor).unwrap(), bytes);
+        fs::write(&file, original).unwrap();
+    }
+    fs::remove_file(&descriptor).unwrap();
+    let extra = cache.join("extra");
+    fs::write(&extra, b"keep").unwrap();
+    assert!(!run().status.success());
+    assert_eq!(fs::read(&extra).unwrap(), b"keep");
+    assert!(!descriptor.exists());
+    fs::remove_file(extra).unwrap();
+
+    let object = cache
+        .join("objects/sha256")
+        .join(artifact.to_string());
+    let saved = project.join("saved-object");
+    fs::rename(&object, &saved).unwrap();
+    assert!(!run().status.success());
+    assert!(!descriptor.exists());
+    symlink(&saved, &object).unwrap();
+    assert!(!run().status.success());
+    assert_eq!(fs::read_link(&object).unwrap(), saved);
+    assert!(!descriptor.exists());
+    fs::remove_file(&object).unwrap();
+    fs::rename(saved, object).unwrap();
+
+    // An existing exact pair must still pass the original release checks.
+    success(run());
+    let manifest = project.join(".srx/evidence/manifest.json");
+    let mut release: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    release["packages"][0]["native_execution"] = false.into();
+    fs::write(manifest, release.to_string()).unwrap();
+    refusal(run(), "successful qualification");
+    assert_eq!(fs::read(&descriptor).unwrap(), bytes);
 }
 
 fn sign(project: &Path, pem: &str, public: &str) -> Output {
@@ -294,7 +447,18 @@ fn same_export_imports_from_disk_and_private_https_with_required_publisher() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().join("consumer");
     fs::create_dir(&project).unwrap();
-    let (pin, artifact) = export_fixture(&project, &temp.path().join("catalog"));
+    let catalog = temp.path().join("catalog");
+    let (pin, artifact) = qualified_fixture(&project, &catalog);
+    success(
+        authorize(&project, &catalog, true)
+            .output()
+            .unwrap(),
+    );
+    fs::rename(
+        project.join(".srx/evidence/artifacts.json"),
+        project.join(".srx/artifacts.json"),
+    )
+    .unwrap();
     fs::write(
         project.join("main.srx"),
         "inputs { pkgs = \"path:../catalog\"; }\npub let hello = pkgs::hello;\n",

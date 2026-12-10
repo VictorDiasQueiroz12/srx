@@ -73,6 +73,32 @@ fn realize(
 }
 
 #[test]
+fn missing_descriptor_under_prefer_depends_on_authority() {
+    let fixture = Fixture::new();
+    let dir = fixture.temp.path();
+    let config = |authority: String| {
+        UserConfiguration::parse(&format!(
+            "[artifacts]\npolicy = 'prefer'\ndescriptor = {:?}\ncache-directory = {:?}\n{authority}",
+            dir.join("absent.json"), dir.join("cache")), dir.join("receiver")).unwrap()
+    };
+    let digest = ContentDigest::sha256(&fixture.descriptor.encode().unwrap());
+    let pinned = config(format!("descriptor-sha256 = '{digest}'"));
+    let publisher = config(format!(
+        "[artifacts.publisher]\nsignature = {:?}\ntrusted-keys = ['{}']",
+        dir.join("artifacts.sig"),
+        key_hex(&key(1))
+    ));
+    assert!(
+        matches!(realize(&fixture, &pinned), Err(RealizeError::Artifact(e))
+        if matches!(*e, ArtifactError::Io(ref err) if err.kind() == std::io::ErrorKind::NotFound))
+    );
+    assert!(matches!(
+        realize(&fixture, &publisher),
+        Err(RealizeError::MissingToolchain)
+    ));
+}
+
+#[test]
 fn offline_verification_and_key_rotation_preserve_result_identity() {
     let fixture = Fixture::new();
     let old = key(1);
