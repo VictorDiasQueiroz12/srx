@@ -101,7 +101,7 @@ fn qualified_fixture(project: &Path, catalog: &Path) -> (ContentDigest, ContentD
     .unwrap();
     let identity = &lock.versions[0].identity;
 
-    let store = Store::initialize(&project.join(".srx/store")).unwrap();
+    let store = Store::initialize(&project.join(".srx/qualification-store")).unwrap();
     let elf = fixtures::elf(2, None, &[], None, None);
     let bytes = fixtures::artifact(&[("bin/hello", true, &elf)]);
     let artifact = ContentDigest::sha256(&bytes);
@@ -442,6 +442,14 @@ fn serve_cache(
     (origin, worker)
 }
 
+fn tutorial_block(name: &str, language: &str) -> &'static str {
+    let marker = format!("<!-- example: {name} -->\n```{language}\n");
+    let (_, rest) = include_str!("../../../docs/artifacts.md")
+        .split_once(&marker)
+        .unwrap();
+    rest.split_once("\n```").unwrap().0
+}
+
 #[test]
 fn same_export_imports_from_disk_and_private_https_with_required_publisher() {
     let temp = tempfile::tempdir().unwrap();
@@ -547,12 +555,40 @@ fn same_export_imports_from_disk_and_private_https_with_required_publisher() {
         ),
         "not in the allowlist",
     );
-    let remote = success(build(
-        &trusted,
-        &public,
-        ".srx/remote-store",
-        false,
-    ));
+    let settings = tutorial_block("cache-client-config", "toml")
+        .replace(
+            "\"/absolute/path/hello-project/.srx/authority/artifacts.json\"",
+            &format!("{descriptor:?}"),
+        )
+        .replace(
+            "\"/absolute/path/hello-project/.srx/authority/artifacts.sig\"",
+            &format!("{signature:?}"),
+        )
+        .replace(
+            "\"/absolute/path/cache-lan-ca.pem\"",
+            &format!("{ca:?}"),
+        )
+        .replace("https://cache.lan:8443", &origin)
+        .replace(
+            "<reviewed raw Ed25519 public key in lowercase hex>",
+            &public,
+        );
+    fs::write(&config, settings).unwrap();
+    assert!(!project.join(".srx/store").exists());
+    let command = format!(
+        "srx() {{ \"$SRX_TEST_BINARY\" \"$@\"; }}\n{}",
+        tutorial_block("cache-client-build", "sh")
+    );
+    let remote = success(
+        Command::new("sh")
+            .args(["-eu", "-c", &command])
+            .current_dir(&project)
+            .env("HOME", &project)
+            .env("XDG_CONFIG_HOME", project.join("config"))
+            .env("SRX_TEST_BINARY", env!("CARGO_BIN_EXE_srx"))
+            .output()
+            .unwrap(),
+    );
     assert!(remote.starts_with("imported "), "{remote}");
     assert!(
         remote.lines().any(|line| line == manifest_line),
