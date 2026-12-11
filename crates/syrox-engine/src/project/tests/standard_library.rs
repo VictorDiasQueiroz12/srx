@@ -157,6 +157,13 @@ fn shell_secret_migration_requires_a_new_standard_pin_and_explicit_consent() {
     );
     lock_project_with(&project.0, &previous).unwrap();
     prepare_project_consumer_with(&project.0, &previous, "shell").unwrap();
+    assert!(matches!(
+        prepare_project_consumer_with(&project.0, &current, "shell"),
+        Err(ProjectOperationError::StandardLibraryDrift)
+    ));
+    lock_project_with(&project.0, &current).unwrap();
+    check_project_lock_with(&project.0, &current).unwrap();
+    prepare_project_consumer_with(&project.0, &current, "shell").unwrap();
 
     project.write("main.srx", source);
     lock_project_with(&project.0, &previous).unwrap();
@@ -187,6 +194,7 @@ fn shell_secret_migration_requires_a_new_standard_pin_and_explicit_consent() {
         ),
     );
     lock_project_with(&project.0, &current).unwrap();
+    check_project_lock_with(&project.0, &current).unwrap();
     prepare_project_consumer_with(&project.0, &current, "shell").unwrap();
     assert!(matches!(
         prepare_project_consumer_with(&project.0, &previous, "shell"),
