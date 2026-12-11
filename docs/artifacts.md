@@ -105,7 +105,15 @@ assets and a qualified GNU `hello` 2.12.1 entry. Both hosts must use the
 same `catalog-<full-commit-SHA>` tag and a compatible `srx` and GitHub CLI
 with attestation support. The catalog
 workflow must first be enabled with a compatible core pin and cache
-credentials to publish those assets.
+credentials to publish those assets. If your release does not provide them
+yet, you can exercise the CLI import on Linux x86-64 from a core checkout.
+This integration test creates a local catalog, publisher, private CA and
+HTTPS server, then compares the disk and HTTPS imports:
+
+```sh
+cargo test --locked -p syrox --test artifact_cache \
+  same_export_imports_from_disk_and_private_https_with_required_publisher -- --exact
+```
 
 ### Host A: export, check, and serve the directory
 
@@ -173,13 +181,17 @@ gh release download "$TAG" -R ryro-hq/srx-pkgs -D .srx/authority \
   -p artifacts.json -p artifacts.sig
 ```
 
-Save this as `main.srx`:
+Create and lock the client project:
 
-```srx
+<!-- onboarding: cache-client -->
+```sh
+cat > main.srx <<'SRX'
 inputs { pkgs = "path:../srx-pkgs"; }
 
 let packages = pkgs.forPlatform { system = "linux-x86_64"; };
 pub let hello = package_recipe(packages.hello { version = "2.12.1"; });
+SRX
+srx project lock .
 ```
 
 Save this as `cache.toml` with the real absolute paths and the reviewed public
@@ -187,6 +199,7 @@ key. Resolve `cache.lan` to host A. Omit `cache-ca` for a server authenticated
 by the bundled public roots; when it is set, only the specified roots are
 used for the exact `cache-origin` (scheme, host and port).
 
+<!-- example: cache-client-config -->
 ```toml
 [artifacts]
 policy = "require"
@@ -199,8 +212,8 @@ signature = "/absolute/path/hello-project/.srx/authority/artifacts.sig"
 trusted-keys = ["<reviewed raw Ed25519 public key in lowercase hex>"]
 ```
 
+<!-- example: cache-client-build -->
 ```sh
-srx project lock .
 srx build .#hello --config ./cache.toml --store ./.srx/store
 ```
 
