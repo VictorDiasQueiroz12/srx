@@ -163,6 +163,7 @@ pub(crate) struct GenerationManifest {
     pub(in crate::deployment) session_states: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(in crate::deployment) secrets: BTreeMap<String, BTreeSet<String>>,
+    // Preserve the wire distinction between historical and private-file Shell snapshots.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     private_secret_files: bool,
     pub(in crate::deployment) selections: BTreeSet<Selection>,

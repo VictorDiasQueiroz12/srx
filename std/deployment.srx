@@ -92,6 +92,5 @@ mod std::deployment {
     struct Shell {
         pkgs: [PackageSelection];
         services: [Service];
-        private_secret_files: bool = false;
     }
 }

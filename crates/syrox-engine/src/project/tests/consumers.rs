@@ -927,23 +927,18 @@ fn secret_files_require_declarations_and_services_refuses_public_exposure() {
         "services = [];",
         &format!("services = [{service}];"),
     );
-    let error = package_plan(&source).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("private_secret_files = true")
-    );
-    let shell_source = source.replace(
-        "services = [",
-        "private_secret_files = true; services = [",
-    );
-    let plan = package_plan(&shell_source).unwrap();
+    let plan = package_plan(&source).unwrap();
     let consumer = plan.consumers().next().unwrap();
     assert_eq!(consumer.services()[0].secrets(), ["token"]);
+    let shell_command = &consumer.services()[0].commands()[0];
+    let secret_file = crate::plan::PlanCommandArgument::SecretFile("token".into());
     assert_eq!(
-        consumer.services()[0].commands()[0].arguments(),
-        &[crate::plan::PlanCommandArgument::SecretFile("token".into())]
+        shell_command.arguments(),
+        std::slice::from_ref(&secret_file)
     );
+    assert_eq!(shell_command.environment()[0].name, "TOKEN_FILE");
+    assert_eq!(shell_command.environment()[0].value, secret_file);
+    assert_eq!(shell_command.expose(), Some("run"));
     let sources = crate::config::ShellSecretSources::new([
         (
             "credentials".into(),
@@ -961,26 +956,41 @@ fn secret_files_require_declarations_and_services_refuses_public_exposure() {
     assert_eq!(selected.len(), 1);
     assert!(!format!("{sources:?}").contains("sentinel"));
     assert!(!plan.to_string().contains("sentinel"));
-    let services = source
-        .replace("std::Shell", "std::Services")
-        .replace("expose = std::Option::Some(\"run\");", "");
+    let services_with_exposure = source.replace("std::Shell", "std::Services");
+    assert!(matches!(
+        package_plan(&services_with_exposure),
+        Err(ProjectOperationError::Plan(
+            crate::plan::PlanError::InvalidService {
+                reason: "commands using service credentials cannot be exposed",
+                ..
+            }
+        ))
+    ));
+    let services = services_with_exposure.replace("expose = std::Option::Some(\"run\");", "");
     let plan = package_plan(&services).unwrap();
     assert!(plan.to_string().contains("token"));
-    assert!(package_plan(&services.replace("TOKEN_FILE", "CREDENTIALS_DIRECTORY")).is_err());
+    assert!(matches!(
+        package_plan(&services.replace("TOKEN_FILE", "CREDENTIALS_DIRECTORY")),
+        Err(ProjectOperationError::Plan(
+            crate::plan::PlanError::InvalidService {
+                reason: "CREDENTIALS_DIRECTORY is reserved for delivery",
+                ..
+            }
+        ))
+    ));
     assert!(
         crate::config::ShellSecretSources::default()
             .for_consumer(consumer)
             .is_err()
     );
     for rejected in [
-        shell_source.replace("secrets = [\"token\"];", ""),
-        shell_source.replace(
+        source.replace("secrets = [\"token\"];", ""),
+        source.replace(
             "secrets = [\"token\"];",
             "secrets = [\"token\", \"token\"];",
         ),
-        shell_source.replace("\"token\"", "\"../secret\""),
-        source.replace("std::Shell", "std::Services"),
-        shell_source.replace(
+        source.replace("\"token\"", "\"../secret\""),
+        source.replace(
             "secrets = [\"token\"];",
             &format!(
                 "secrets = [{}];",
@@ -1011,7 +1021,7 @@ fn declared_secret_limits_cover_per_service_and_consumer_boundaries() {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "outputs {{ shell: std::Shell = std::Shell {{ private_secret_files = true; pkgs = []; services = [{services}]; }}; }}"
+            "outputs {{ shell: std::Shell = std::Shell {{ pkgs = []; services = [{services}]; }}; }}"
         )
     }
     assert_eq!(

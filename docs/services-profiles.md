@@ -93,10 +93,12 @@ configuration validators.
 
 Planning and builds do not look up the source. This provider requires a system
 manager profile and the existing delegated non-root execution identity. Before
-changing any running unit, apply checks for an administrator-provisioned file
-at `/etc/syrox/credentials/<unit>.service/<name>`. If a grant is missing or
-inadmissible, the preflight diagnostic identifies the expected path and the
-running generation is left alone.
+changing any running unit, apply checks for an explicit administrator grant
+at `/etc/syrox/credentials/<unit>.service/<name>`. Upgrading an existing
+installation leaves its running units alone. The next apply checks the grants
+for credential references in the selected generation. If a grant is missing
+or inadmissible, the preflight diagnostic identifies the expected path and
+the running generation is left alone.
 
 All path components must be root-owned, without group or other write access,
 and usable by the delegated identity for traversal. A per-unit directory can
@@ -112,12 +114,11 @@ another plaintext copy or pass the value to builds.
 Treat a provisioned file as immutable while its reference is in use, including
 across automatic restarts and apply recovery. This first provider does not pin
 the file's version, monitor replacements, or restore past bytes on rollback.
-To select a different value explicitly, provision a new name and change the
-command's reference. Encrypted providers and automatic rotation are separate
-work. This host provider applies only to system-manager Services. Managed
-Shell has an explicit opt-in for private secret files. See the
-[Shell contract and migration](migrations/services.md#managed-shell-secret-files).
-
+To rotate a credential, grant a new name for the unit, update the service
+declaration and command reference, and apply the updated generation. Keep
+previous grants available for any retained generation you expect to roll back
+to. Managed Shell uses
+[local file grants and session snapshots](migrations/services.md#managed-shell-secret-files).
 
 ## Linux requirements and qualification
 

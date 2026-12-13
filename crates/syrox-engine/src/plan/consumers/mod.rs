@@ -294,37 +294,19 @@ pub(super) fn consumer(
         service: None,
         path: None,
     };
-    // Engine clients may supply the previously pinned, two-field std::Shell.
-    // Its type still identifies ordinary shells, but cannot authorize the new delivery.
-    let (path, names): (&[&str], &[&str]) = match kind {
-        PlanConsumerKind::Services => (SERVICES_PATH, &["pkgs", "services"]),
-        PlanConsumerKind::Shell if matches!(value, Value::Struct { fields, .. } if fields.len() == 2) => {
-            (SHELL_PATH, &["pkgs", "services"])
-        }
-        PlanConsumerKind::Shell => (
-            SHELL_PATH,
-            &[
-                "pkgs",
-                "services",
-                "private_secret_files",
-            ],
-        ),
+    let path = match kind {
+        PlanConsumerKind::Services => SERVICES_PATH,
+        PlanConsumerKind::Shell => SHELL_PATH,
     };
-    let fields = fields(value, path, names, context, budget)?;
+    let fields = fields(
+        value,
+        path,
+        &["pkgs", "services"],
+        context,
+        budget,
+    )?;
     let pkgs = packages(&fields[0].1, index, context, budget)?;
     let services = services(&fields[1].1, index, context, budget)?;
-    if kind == PlanConsumerKind::Shell
-        && services
-            .iter()
-            .any(|service| !service.secrets().is_empty())
-        && !matches!(fields.get(2), Some((_, Value::Variant { ty, index: 1, payload }))
-            if exact_nominal(ty, &["std", "Bool"]) && payload.is_empty())
-    {
-        return context.invalid(
-            "Shell secrets require private_secret_files = true; review the private file contract and run srx project lock",
-            budget,
-        );
-    }
     if kind == PlanConsumerKind::Shell
         && services
             .iter()

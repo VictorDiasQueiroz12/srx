@@ -28,7 +28,7 @@ pub(super) fn mount_secrets(
         // The previous role required content seals on the inode at the final path.
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "legacy Shell secret delivery requires a sealed inode; opt in to private_secret_files and relock the project",
+            "legacy Shell secret delivery is unsupported; upgrade the CLI and worker together, then open a new managed Shell session",
         ));
     }
 
