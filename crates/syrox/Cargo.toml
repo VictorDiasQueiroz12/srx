@@ -38,6 +38,9 @@ tempfile = "=3.27.0"
 serde = { version = "=1.0.230", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "signal", "macros"] }
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs"] }
+
 [lints]
 workspace = true
 

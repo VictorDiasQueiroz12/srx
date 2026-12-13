@@ -1,6 +1,6 @@
 use super::{ArtifactDescriptor, ArtifactError, MAX_DESCRIPTOR, invalid, read_file};
 use crate::{config::ArtifactPublisher, store::ContentDigest};
-use ring::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
+use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
 use rustls::pki_types::{PrivatePkcs8KeyDer, pem::PemObject as _};
 use std::{
     io::{Read, Write as _},
@@ -46,7 +46,7 @@ pub fn sign_artifacts(
         );
         // Standard OpenSSL PKCS#8 keys omit the public key. Compare the
         // derived key against the independently reviewed key in all cases.
-        Ed25519KeyPair::from_pkcs8_maybe_unchecked(der.secret_pkcs8_der())
+        Ed25519KeyPair::from_pkcs8(der.secret_pkcs8_der())
             .map_err(|_| invalid("publisher private key is not a valid Ed25519 key"))?
     };
     if key.public_key().as_ref() != expected_public_key {
