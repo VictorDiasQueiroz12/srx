@@ -50,25 +50,85 @@ impl Catalog {
     }
 }
 
-pub(super) fn download(url: &str, limit: u64, origin: &str) -> Result<Vec<u8>, CatalogError> {
-    let host = url::Url::parse(origin).map_err(|error| invalid(error.to_string()))?;
-    let host = host
-        .host_str()
-        .ok_or_else(|| invalid("origin has no host"))?;
-    crate::acquire::https::download_authenticated(
-        crate::acquire::https::DownloadRequest {
-            url,
-            maximum_bytes: limit,
-            policy: crate::acquire::https::HttpsTransportPolicy::default(),
-            custom_roots: None,
-            accept: None,
-            hosts: Some(&[host]),
-            redirect_origins: None,
-        },
-        std::time::Instant::now(),
-        &crate::cancellation::Cancellation::default(),
-    )
-    .map_err(|error| invalid(error.to_string()))
+pub(super) fn redirect_origins(channel: &Channel) -> Result<Vec<url::Origin>, CatalogError> {
+    use crate::acquire::https::validate_https_origin;
+
+    if channel.redirect_origins.len() > 8
+        || (!channel.redirect_origins.is_empty() && channel.signing_key.is_none())
+    {
+        return Err(invalid(
+            "only signed channels may pin up to eight redirect origins",
+        ));
+    }
+    let root = url::Url::parse(&channel.origin).map_err(|error| invalid(error.to_string()))?;
+    let mut origins = vec![root.origin()];
+    for value in &channel.redirect_origins {
+        let origin = validate_https_origin(value).map_err(|error| invalid(error.to_string()))?;
+        if origins.contains(&origin) {
+            return Err(invalid("duplicate channel redirect origin"));
+        }
+        origins.push(origin);
+    }
+    Ok(origins)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Download {
+    Feed,
+    Asset,
+}
+
+impl Download {
+    pub(super) fn fetch(
+        self,
+        url: &str,
+        limit: u64,
+        channel: &Channel,
+    ) -> Result<Vec<u8>, CatalogError> {
+        self.fetch_with_certificate(url, limit, channel, None)
+    }
+
+    fn fetch_with_certificate(
+        self,
+        url: &str,
+        limit: u64,
+        channel: &Channel,
+        test_certificate: Option<rustls::pki_types::CertificateDer<'static>>,
+    ) -> Result<Vec<u8>, CatalogError> {
+        let host = url::Url::parse(&channel.origin).map_err(|error| invalid(error.to_string()))?;
+        let initial = url::Url::parse(url).map_err(|error| invalid(error.to_string()))?;
+        if initial.origin() != host.origin() {
+            return Err(invalid(
+                "download URL is outside the channel origin",
+            ));
+        }
+        let origins = match self {
+            Self::Asset => redirect_origins(channel)?,
+            Self::Feed => vec![host.origin()],
+        };
+        let host = host
+            .host_str()
+            .ok_or_else(|| invalid("origin has no host"))?;
+        let hosts = [host];
+        crate::acquire::https::download_authenticated(
+            crate::acquire::https::DownloadRequest {
+                url,
+                maximum_bytes: limit,
+                policy: crate::acquire::https::HttpsTransportPolicy::default(),
+                custom_roots: None,
+                test_certificate,
+                accept: None,
+                hosts: channel
+                    .redirect_origins
+                    .is_empty()
+                    .then_some(&hosts[..]),
+                redirect_origins: Some(&origins),
+            },
+            std::time::Instant::now(),
+            &crate::cancellation::Cancellation::default(),
+        )
+        .map_err(|error| invalid(error.to_string()))
+    }
 }
 
 pub(super) fn verify_signature(

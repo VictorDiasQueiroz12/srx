@@ -97,6 +97,7 @@ impl<'a> Cache<'a> {
                     maximum_redirects: 0,
                 },
                 custom_roots: roots,
+                test_certificate: None,
                 accept: None,
                 hosts: None,
                 redirect_origins: Some(&[]),

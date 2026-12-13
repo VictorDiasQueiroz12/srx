@@ -339,16 +339,13 @@ async fn stream_https(
     cancellation: &crate::cancellation::Cancellation,
     mut staging: StoreStaging,
 ) -> Result<StoreStaging, HttpsError> {
-    let custom_roots = match test_certificate.map(single_root).transpose() {
-        Ok(roots) => roots,
-        Err(error) => return Err(abort_with_error(staging, error)),
-    };
     let result = download_https(
         DownloadRequest {
             url: &request.url,
             maximum_bytes: request.maximum_bytes,
             policy,
-            custom_roots: custom_roots.as_ref(),
+            custom_roots: None,
+            test_certificate,
             accept: None,
             hosts: None,
             redirect_origins: request.redirect_origins.as_deref(),
@@ -364,7 +361,7 @@ async fn stream_https(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn single_root(
     certificate: rustls::pki_types::CertificateDer<'static>,
 ) -> Result<rustls::RootCertStore, HttpsError> {
@@ -382,6 +379,8 @@ pub(crate) struct DownloadRequest<'a> {
     pub(crate) policy: HttpsTransportPolicy,
     /// An explicit anchor set confined to the requested origin.
     pub(crate) custom_roots: Option<&'a rustls::RootCertStore>,
+    /// A certificate for local TLS fixtures. Redirects still follow caller policy.
+    pub(crate) test_certificate: Option<rustls::pki_types::CertificateDer<'static>>,
     pub(crate) accept: Option<&'a str>,
     pub(crate) hosts: Option<&'a [&'a str]>,
     pub(crate) redirect_origins: Option<&'a [url::Origin]>,
@@ -438,6 +437,7 @@ async fn download_https(
         maximum_bytes,
         policy,
         custom_roots,
+        test_certificate,
         accept,
         hosts,
         redirect_origins,
@@ -453,6 +453,11 @@ async fn download_https(
         for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
             roots
                 .add(der.clone())
+                .map_err(|_| HttpsError::Transport)?;
+        }
+        if let Some(certificate) = test_certificate {
+            roots
+                .add(certificate)
                 .map_err(|_| HttpsError::Transport)?;
         }
         roots
@@ -644,7 +649,8 @@ fn abort_with_error(staging: StoreStaging, primary: HttpsError) -> HttpsError {
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use tests::{
-    serve_observed as serve_observed_test_https, serve_scripted as serve_test_https,
+    serve_delayed_on, serve_observed as serve_observed_test_https,
+    serve_scripted as serve_test_https,
 };
 
 #[cfg(all(test, target_os = "linux"))]
@@ -735,10 +741,11 @@ mod tests {
         thread::JoinHandle<()>,
     ) {
         let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-        serve_delayed_on(
+        serve_observed_on(
             TcpListener::bind("127.0.0.1:0").unwrap(),
             &issued,
             responses,
+            observe,
         )
     }
 
@@ -746,6 +753,27 @@ mod tests {
         listener: TcpListener,
         issued: &rcgen::CertifiedKey<rcgen::KeyPair>,
         responses: Vec<(Vec<u8>, Duration)>,
+    ) -> (
+        String,
+        rustls::pki_types::CertificateDer<'static>,
+        thread::JoinHandle<()>,
+    ) {
+        serve_observed_on(
+            listener,
+            issued,
+            responses
+                .into_iter()
+                .map(|(bytes, delay)| (None, bytes, delay))
+                .collect(),
+            |_| {},
+        )
+    }
+
+    fn serve_observed_on(
+        listener: TcpListener,
+        issued: &rcgen::CertifiedKey<rcgen::KeyPair>,
+        responses: Vec<(Option<String>, Vec<u8>, Duration)>,
+        observe: impl Fn(usize) + Send + 'static,
     ) -> (
         String,
         rustls::pki_types::CertificateDer<'static>,
@@ -864,6 +892,7 @@ mod tests {
                 maximum_bytes: 40,
                 policy: HttpsTransportPolicy::default(),
                 custom_roots: Some(&single_root(certificate).unwrap()),
+                test_certificate: None,
                 accept: Some("application/vnd.github.sha"),
                 hosts: None,
                 redirect_origins: None,
@@ -880,6 +909,7 @@ mod tests {
                 maximum_bytes: 40,
                 policy: HttpsTransportPolicy::default(),
                 custom_roots: None,
+                test_certificate: None,
                 accept: None,
                 hosts: Some(&["api.github.com", "codeload.github.com"]),
                 redirect_origins: None,
