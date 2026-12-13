@@ -481,7 +481,7 @@ fn editor_fixture_and_command_failure_preserve_failed_report() {
 #[test]
 fn registry_classifies_every_ignored_test_and_filters_restart_exactly() {
     let entries = common::gates();
-    assert_eq!(entries.len(), 86);
+    assert_eq!(entries.len(), 87);
     let counts: Vec<_> = [
         "gate",
         "qualification",
@@ -498,7 +498,7 @@ fn registry_classifies_every_ignored_test_and_filters_restart_exactly() {
             .count()
     })
     .collect();
-    assert_eq!(counts, [46, 1, 25, 4, 1, 9]);
+    assert_eq!(counts, [46, 1, 25, 4, 1, 10]);
     let materializer = common::Selection::parse(&[
         "execution::native::secrets::tests::private_shell_files_rotate_without_leaking_descriptors"
             .into(),
