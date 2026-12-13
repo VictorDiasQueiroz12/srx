@@ -123,81 +123,111 @@ fn plan_carries_authenticated_standard_library_provenance() {
     assert!(plan.to_string().contains("std sha256 "));
 }
 
+const RELEASE_CONFIGURATION_SOURCE: &str =
+    include_str!("../../../../../examples/configuration/main.srx");
+const RELEASE_CONFIGURATION_LOCK: &str =
+    include_str!("../../../../../examples/configuration/Syrox.lock");
+const RELEASE_STANDARD_PIN: &str =
+    "std present 14 e591f7e1efc3b75c3934fd9d62310057b51dd32edf5d97fb8ae8d3d94290b269";
+
 #[test]
-fn shell_secret_migration_requires_a_new_standard_pin_and_explicit_consent() {
-    let project = TempProject::new();
-    let source = r#"outputs {
-        shell: std::Shell = std::Shell {
-            pkgs = []; services = [std::Service { id = "web"; secrets = ["token"]; }];
-        };
-    }"#;
-    let current = package_configuration();
-    let field = "        private_secret_files: bool = false;\n";
-    let previous_sources = AuthenticatedStandardLibrary::bundled()
-        .sources()
-        .map(|source| {
-            let text = if source.name() == "std/deployment.srx" {
-                assert!(source.text().contains(field));
-                source.text().replace(field, "")
-            } else {
-                source.text().to_owned()
-            };
-            AuthenticatedStandardSource::from_authenticated(source.name(), text).unwrap()
-        })
-        .collect();
-    let previous = CheckConfiguration {
-        standard_library: Some(
-            AuthenticatedStandardLibrary::from_authenticated(previous_sources).unwrap(),
-        ),
-        ..CheckConfiguration::default()
+fn v0_1_0_pinned_shell_prepares_without_relocking() {
+    let plan = prepare_release_shell(
+        RELEASE_CONFIGURATION_SOURCE,
+        RELEASE_CONFIGURATION_LOCK,
+    );
+    let service = &plan.consumers().next().unwrap().services()[0];
+    assert_eq!(service.id(), "editor");
+    assert!(service.secrets().is_empty());
+    assert_eq!(service.files()[0].path(), "settings.ini");
+    assert_eq!(
+        service.files()[0].text(),
+        "[editor]\nindent = 4\n"
+    );
+}
+
+#[test]
+fn v0_1_0_pinned_shell_preserves_secret_file_commands_without_relocking() {
+    let source = r#"mod factories { mod tools {
+    pub fn recipe() -> std::Recipe {
+        std::Recipe {
+            package = std::Package { id = "tools"; dependencies = []; };
+            acquisition = std::Option::Some(std::Acquisition { sources = [std::source_request(
+                "https://fixture.invalid/data",
+                "0000000000000000000000000000000000000000000000000000000000000000", 4096
+            )]; });
+            build = std::Option::Some(std::Build {
+                profile = std::BuildProfile::HostBootstrap; source_directory = "fixture";
+                timeout_seconds = 1; source_format = std::BuildSourceFormat::Raw;
+                steps = [std::BuildStep::Copy(std::BuildPath::Source, std::BuildPath::Output("out", "bin/run"))];
+            });
+            commands = [std::Command { name = "run"; output = "out"; path = "bin/run"; }];
+        }
+    }
+} }
+pub publish(factories, recipe): std::Recipe;
+outputs {
+    shell: std::Shell = std::Shell {
+        pkgs = [];
+        services = [std::Service {
+            id = "web"; secrets = ["token"];
+            commands = [std::ServiceCommand {
+                name = "run"; command = std::recipe_command(tools, "run");
+                arguments = [std::CommandArgument::SecretFile("token")];
+            }];
+        }];
     };
-    project.write(
-        "main.srx",
-        &source.replace(r#"secrets = ["token"];"#, ""),
-    );
-    lock_project_with(&project.0, &previous).unwrap();
-    prepare_project_consumer_with(&project.0, &previous, "shell").unwrap();
-    assert!(matches!(
-        prepare_project_consumer_with(&project.0, &current, "shell"),
-        Err(ProjectOperationError::StandardLibraryDrift)
-    ));
-    lock_project_with(&project.0, &current).unwrap();
-    check_project_lock_with(&project.0, &current).unwrap();
-    prepare_project_consumer_with(&project.0, &current, "shell").unwrap();
+}
+"#;
+    // V0.1.0 project and main pins for the fixture above. Use the release
+    // example's exact std pins, since both projects have no inputs or assets.
+    let header = "syrox-lock
+hash sha256
+project 3c69fcac5b094907989936cbec675f499d14796d105265982c9e354610404dc0
+main 1298 6cba2e50de24029346cfe76816521fd3869f5b471506b99b56b95c15b39c397e
+inputs 0
+";
+    let (_, standard_and_footer) = RELEASE_CONFIGURATION_LOCK
+        .split_once("\nstd present ")
+        .unwrap();
+    let lock = format!("{header}std present {standard_and_footer}");
 
+    let plan = prepare_release_shell(source, &lock);
+    let service = &plan.consumers().next().unwrap().services()[0];
+    assert_eq!(service.id(), "web");
+    assert_eq!(service.secrets(), ["token"]);
+    assert_eq!(
+        service.commands()[0].arguments(),
+        &[crate::plan::PlanCommandArgument::SecretFile("token".into())]
+    );
+}
+
+fn prepare_release_shell(source: &str, lock: &str) -> crate::plan::Plan {
+    assert!(
+        lock.lines()
+            .any(|line| line == RELEASE_STANDARD_PIN)
+    );
+    let project = TempProject::new();
     project.write("main.srx", source);
-    lock_project_with(&project.0, &previous).unwrap();
-    let legacy = plan_project_consumer_with(&project.0, &previous, "shell").unwrap_err();
-    assert!(
-        legacy
-            .to_string()
-            .contains("private_secret_files = true")
-    );
-    assert!(matches!(
-        prepare_project_consumer_with(&project.0, &current, "shell"),
-        Err(ProjectOperationError::StandardLibraryDrift)
-    ));
+    project.write("Syrox.lock", lock);
+    let configuration = package_configuration();
 
-    lock_project_with(&project.0, &current).unwrap();
-    let error = plan_project_consumer_with(&project.0, &current, "shell").unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("private_secret_files = true")
-    );
+    check_project_lock_with(&project.0, &configuration).unwrap();
+    let plan = plan_project_consumer_with(&project.0, &configuration, "shell").unwrap();
 
-    project.write(
-        "main.srx",
-        &source.replace(
-            "pkgs = [];",
-            "private_secret_files = true; pkgs = [];",
-        ),
+    assert_eq!(plan.consumers().len(), 1);
+    assert_eq!(
+        plan.consumers().next().unwrap().kind(),
+        crate::plan::PlanConsumerKind::Shell
     );
-    lock_project_with(&project.0, &current).unwrap();
-    check_project_lock_with(&project.0, &current).unwrap();
-    prepare_project_consumer_with(&project.0, &current, "shell").unwrap();
-    assert!(matches!(
-        prepare_project_consumer_with(&project.0, &previous, "shell"),
-        Err(ProjectOperationError::StandardLibraryDrift)
-    ));
+    assert_eq!(
+        fs::read_to_string(project.0.join("main.srx")).unwrap(),
+        source
+    );
+    assert_eq!(
+        fs::read_to_string(project.0.join("Syrox.lock")).unwrap(),
+        lock
+    );
+    assert_eq!(fs::read_dir(&project.0).unwrap().count(), 2);
+    plan
 }

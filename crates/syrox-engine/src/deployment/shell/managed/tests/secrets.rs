@@ -15,8 +15,7 @@ fn prepared_process(
         "Shell",
         store,
         |text| {
-            text.replace("std::Shell {", "std::Shell { private_secret_files = true;")
-                .replace(r#"id = "probe";"#, r#"id = "probe"; secrets = ["token"];"#)
+            text.replace(r#"id = "probe";"#, r#"id = "probe"; secrets = ["token"];"#)
                 .replace("commands = [std::ServiceCommand {", r#"commands = [
                     std::ServiceCommand {
                         name = "inspect"; expose = std::Option::Some("secret");

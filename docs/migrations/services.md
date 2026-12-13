@@ -38,53 +38,48 @@ srx project lock --check .
 srx project plan . --output os
 ```
 
-The bundled standard library has a new identity. Its pin must be updated with
-the explicit `project lock` command, even for projects that only use `Shell`.
-Profile apply's automatic root-file refresh rejects an old standard-library pin
-and leaves the lock untouched. Locking does not build packages or apply services.
+Projects still pinned to a standard library from before the `Os` rename must
+explicitly update that pin with `project lock`, including Shell-only projects.
+Profile apply's automatic root-file refresh rejects that old pin and leaves
+the lock untouched. Locking does not build packages or apply services.
 
 ## Managed Shell secret files
 
-Upgrade the CLI and worker together. Add `private_secret_files = true` to each
-`std::Shell` output that declares a secret. Keep the service names, secret names,
-and `SecretFile` references used by your commands. For example, add the opt-in to
-an output with declarations like these:
+A project already locked with v0.1.0 can use the updated CLI and worker with
+its existing source and lock. If you tried the intermediate revision of this
+change that added `private_secret_files` to `std::Shell`, remove the field from
+your project. Run `srx project lock .` in dependency order to renew any locks
+written with that intermediate standard library, then check with
+`srx project lock --check .`.
 
-```srx
-outputs {
-    shell: std::Shell = std::Shell {
-        pkgs = [];
-        services = [std::Service { id = "web"; secrets = ["token"]; }];
-        private_secret_files = true;
-    };
-}
-```
+An existing Shell with secret declarations and matching local grants uses
+private secret files the next time you start it in managed mode with
+`--session-state` and `--systemd-user-bus`. Each grant is an explicit
+`[shell.secrets.SERVICE]` entry mapping the declared name to an absolute host
+file outside the Shell working directory. A grant is required for each secret
+declared by a service, even if none of its commands uses `SecretFile`. On that
+next managed launch, a configured background process can start before the
+interactive command. v0.1.0 stopped at the secret mount. Direct mode does not
+deliver secrets.
 
-Run `srx project lock .` in dependency order with the updated executable, then
-`srx project lock --check .`. The old standard-library pin produces a drift
-error. After relocking, a Shell with declarations still requires the explicit
-opt-in. Shells without secrets only need the new standard-library pin, not a
-source change.
+Upgrade the CLI and worker together. An older worker rejects the private file
+mount role sent by the updated CLI. The updated worker rejects the legacy
+Shell secret mount request from an older CLI. Historical session records
+retain their original identity for cleanup.
 
-Keep the existing `[shell.secrets.SERVICE]` entries in local configuration and
-the managed invocation (`--session-state` and `--systemd-user-bus`). Each entry
-still points to an absolute host file outside the Shell working directory. Direct
-mode does not deliver secrets, and Shell does not use the system Services
-credential directory or `LoadCredential=`.
+`SecretFile` still supplies the path `/syrox/secrets/SERVICE/NAME`. The worker
+validates the seals on the read-only memfd used for transport and copies the
+exact bytes to a different inode on private tmpfs. The file at the payload path
+is a regular file owned by the sandbox user, with mode `0400`, link count zero,
+and a read-only mount with `nosuid`, `nodev` and `noexec`. The delivered inode
+does not carry the transport seals. Commands that relied on `F_GET_SEALS` at
+that path should use the file and mount properties instead. A missing transport
+seal or an unavailable mount stops preparation before payload execution. The
+payload starts with only its standard input, output and error descriptors.
 
-`SecretFile` still supplies the path `/syrox/secrets/SERVICE/NAME`. If a command
-checked `F_GET_SEALS` on that path, update it to verify the delivered file and
-mount instead. The worker checks the seals on the read-only memfd used for
-transport, then copies its exact bytes to a different inode on private tmpfs.
-The delivered file is regular, owned by the sandbox user, mode `0400`, and has
-link count zero. Its mount is read-only, `nosuid`, `nodev`, and `noexec`. The
-payload starts with only its standard input, output, and error descriptors.
-Opening a new session after rotating a source selects the new bytes; existing
-sessions keep their snapshots.
-
-Older workers reject the new mount role. Historical session records retain
-their original identity for cleanup. An unavailable mount or missing transport
-seal stops preparation before the payload starts.
+After rotating a Shell source, open a new managed session to read the new
+bytes. Existing sessions keep their snapshots. System Services use separate
+[administrator grants and rotation procedures](../services-profiles.md#host-credentials-for-system-services).
 
 ## Commands and existing installations
 
