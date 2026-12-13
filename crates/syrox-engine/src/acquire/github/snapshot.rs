@@ -381,6 +381,7 @@ impl GithubSession {
                 maximum_bytes,
                 policy: self.configuration.transport,
                 custom_roots: None,
+                test_certificate: None,
                 accept,
                 hosts: Some(&["api.github.com", "codeload.github.com"]),
                 redirect_origins: None,
