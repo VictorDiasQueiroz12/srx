@@ -4635,11 +4635,11 @@ version = "0.1.0"
 name = "syrox-engine"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "flate2",
  "libc 1.0.0-alpha.5",
  "rcgen",
  "reqwest",
- "ring",
  "roxmltree",
  "rustls",
  "serde",

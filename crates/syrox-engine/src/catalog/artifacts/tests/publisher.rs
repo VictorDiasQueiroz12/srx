@@ -1,6 +1,6 @@
 use super::*;
 use crate::realize::{RealizeError, RealizeOptions, realize_output, resolve_plan_output};
-use ring::signature::{Ed25519KeyPair, KeyPair as _};
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 
 const HEADER: &str = formats::ARTIFACT_PUBLISHER_SIGNATURE_LINE;
 
