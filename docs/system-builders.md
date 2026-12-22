@@ -6,6 +6,15 @@ contracts below provide admission, read-only observations and narrow privileged
 scratch primitives; they do not enable a new execution profile or grant
 authority over a directory or filesystem.
 
+For [#76](https://github.com/ryro-hq/srx/issues/76), the large-build path will
+finish the existing System executor rather than relax the Standard/Large
+envelopes or bind an unbounded disk directory into the sandbox. System builds
+will use separately bounded on-disk ext4 scratch and output volumes, supervised
+workers and System receipts. This keeps ordinary recipe declarations and
+identity formats unchanged. Ordinary builds keep using tmpfs; disk-backed
+storage is an explicit System selection, not an automatic size threshold in
+the ordinary backends.
+
 ## Explicit admission
 
 `syrox_system::budget::BuildBudget` requires positive limits for memory, CPU,
@@ -21,7 +30,8 @@ establish current capacity and enforce every admitted resource.
 
 The user configuration accepts a separate `[build.system]` section. It does not
 select `[build.managed]`, authorize HostBootstrap, or expand any ordinary recipe
-limit. Worker/scope/endpoint paths and all eight maximum dimensions are explicit:
+limit. Worker/scope/endpoint paths and all eight workspace/worker maximum
+dimensions are explicit. A separate per-source transport ceiling is optional:
 
 ```toml
 [store]
@@ -44,6 +54,7 @@ scratch-bytes = 68719476736
 files = 1000000
 output-bytes = 17179869184
 duration-seconds = 14400
+source-bytes = 268435456
 ```
 
 Replace the worker hash with the explicitly selected executable's complete pin.
@@ -52,18 +63,30 @@ fields, scope-specific bus selection and canonical paths. It opens none of the
 worker, bus, socket parent, helper or Store paths. No endpoints, ceilings or host
 toolchain are inferred from a recipe or an ordinary managed configuration.
 
+`source-bytes` defaults to the current 1 GiB Store blob limit and can be set to
+any positive integer up to that limit. Each Managed component declares its
+transport budget in its locked `SourceRequest.maximum_bytes`. That request must
+fit both the operator's `source-bytes` ceiling and the System's declared
+`scratch_bytes`. A request above either is refused, not silently clamped, even
+if a cached copy happens to be smaller. This is a per-source limit; it is not
+an aggregate quota on the Store. Expanded archive contents are bounded
+separately by the admitted scratch geometry.
+
 ```sh
 srx system plan .#system --builder-config /absolute/builder.toml --json
 ```
 
-This optional flag reads only the explicit user configuration, admits the locked
-System declaration's requested budget, and reports the local maximum, exact
-request, policy fingerprint and operational selections. Any exceeded dimension
-fails before Linux observation, recipe source acquisition or Store/helper activity.
+This optional flag admits the locked System declaration's requested budget and
+the Managed source requests in its package closure (including transitive build
+inputs). It reports the local maximum and the exact System request, the
+eight-dimension policy fingerprint, the source ceiling and the per-package
+requests, and the operational selections. Imported results and HostBootstrap
+sources retain their separate admission contracts. Any exceeded dimension fails
+before Linux observation, recipe source acquisition or Store/helper activity.
 `HostConfiguration` rejects the flag before reading the file; it has no complete
 System build budget. Without the flag, planning reads no builder configuration
 and preserves the existing version-1 observation report/domain. A report with
-builder admission uses version 2 and `srx-system-observation-plan-v2\n` before
+builder admission uses version 3 and `srx-system-observation-plan-v3\n` before
 the same canonical JSON hash.
 
 The result is policy admission only. Worker image, systemd manager, helper
@@ -71,6 +94,12 @@ authority, capacity and runtime enforcement remain explicitly unverified;
 `can_apply` remains false. The root helper independently checks its own policy
 and authenticated caller. Rendering/accepting these operational settings does
 not enable a System executor, install units or permit writes, reboot or recovery.
+
+Engine callers can use `realize::acquire_system_build_sources` to admit the
+same closure before opening the Store. It acquires digest-pinned sources using
+each exact declared size bound and the existing project-local/HTTPS permissions.
+Offline mode never initiates HTTPS transfers. This API acquires and retains
+sources; it does not launch an executor.
 
 ## Prepare a System component and its action
 
@@ -85,10 +114,12 @@ ordinary timeout metadata and selected inputs, plus the configured complete work
 pin and static x86_64 ELF format. This checks the image format, not implementation
 of the System worker protocol. HostBootstrap and ambient host tools are refused.
 The effective duration is the admitted System duration, recorded separately from
-the recipe's ordinary timeout. The source limit is the minimum of its declared
-maximum, the current 1-GiB Store blob limit and the admitted scratch allocation.
-Sources remain streamed and pinned; ordinary Standard/Large source limits remain
-unchanged. Missing or collected source objects report `BuildError::MissingSource`.
+the recipe's ordinary timeout. Preparation repeats policy admission before
+opening a source or input. The action records the recipe's exact admitted source
+limit, not the local source ceiling. Raising that ceiling alone does not change
+the action for a request already admitted. Sources remain streamed and pinned;
+ordinary Standard/Large source limits remain unchanged. Missing or collected
+source objects report `BuildError::MissingSource`.
 
 Selected v2 and chunked v3 inputs are opened through their authenticated result
 contracts and materialized with their own limits. The ordinary managed opener
