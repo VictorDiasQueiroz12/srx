@@ -1,7 +1,12 @@
 //! Live System service-limit probe. No package build or helper access.
 
 use crate::{Result, run};
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::Path,
+    process::Command,
+    time::{Duration, Instant},
+};
 
 pub(super) fn service_limits(bus: &Path, evidence: &Path) -> Result {
     if !bus.is_absolute() {
@@ -56,8 +61,51 @@ pub(super) fn hosted_service_limits(evidence: &Path) -> Result {
             &format!("user@{uid}.service"),
         ],
     )?;
-    service_limits(
-        Path::new(&format!("/run/user/{uid}/bus")),
-        evidence,
-    )
+    let runtime = format!("/run/user/{uid}");
+    let bus = format!("{runtime}/bus");
+    let started = Command::new("systemctl")
+        .args(["--user", "start", "dbus.socket"])
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .status()?;
+    if !started.success() {
+        return Err("could not start the hosted runner's systemd user bus socket".into());
+    }
+    wait_for_manager_name(&bus)?;
+    service_limits(Path::new(&bus), evidence)
+}
+
+fn wait_for_manager_name(bus: &str) -> Result {
+    // A fresh socket activates the D-Bus daemon on first connection. That
+    // connection can receive replies before systemd has subscribed and taken
+    // ownership of its well-known name. Do not retry the actual build probe.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let address = format!("--address=unix:path={bus}");
+    loop {
+        let output = Command::new("busctl")
+            .args([
+                &address,
+                "--timeout=2s",
+                "call",
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                "s",
+                "org.freedesktop.systemd1",
+            ])
+            .output()?;
+        if output.status.success() && output.stdout == b"b true\n" {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "systemd did not own org.freedesktop.systemd1 on {bus}: {}{}",
+                String::from_utf8_lossy(&output.stdout).trim_end(),
+                String::from_utf8_lossy(&output.stderr).trim_end()
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
