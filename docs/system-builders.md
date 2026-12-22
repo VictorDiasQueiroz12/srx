@@ -256,18 +256,28 @@ selections. `verify_service` refuses changed resource properties before manager
 access. `observe_unit` independently reads the complete transient-unit contract
 twice under a stable manager/live invocation and one deadline; its historical
 observation binds the System action, manager, contract and status. It grants no
-worker, gate, retention or settlement authority. Executable-image authentication
-and kernel cgroup readback remain separate checks.
+worker, gate, retention or settlement authority.
+
+`observe_enforced_unit` adds the kernel readback needed before execution.
+It observes the same manager/unit invocation on both sides of reads from a
+pinned live process and its cgroup v2 directory. It rejects unlimited or
+excessive memory/CPU, any swap allowance, process-count drift, or changed
+soft/hard descriptor, file-size and core-dump limits. A narrower finite CPU
+or memory limit is accepted (for example, after kernel page rounding). The
+payload separately rechecks the inherited rlimits before interpreting the
+recipe. Neither check authenticates the worker image or proves settlement;
+the System coordinator still needs to bind these checks to the execution gate.
 
 This adapter does not start units or enforce aggregate disk/output/inode usage.
 Connecting private disk scratch, worker resources, all runtime dimensions,
 settlement and System receipts is still required for a working System executor.
 
 The [native service-limit probe](test-tools.md#system-component-preparation-and-action-identity)
-verified this adapter against an actual non-root transient unit, manager
-properties, child rlimits and kernel cgroup files. It then explicitly stopped
-the unit. This is readback evidence for that subset; the probe runs a diagnostic
-harness and does not execute the action's recipe or qualify resource exhaustion.
+uses a real non-root transient unit, checks manager properties and kernel
+readback, and stops the unit. The CI job **System worker limits (live probe)**
+runs the same harness and captures its report on a disposable GitHub-hosted
+runner. This is not a package qualification: it does not run a recipe or
+configure helper scratch, and it does not qualify GCC, Linux or systemd.
 
 ## Inspect and extract larger System sources
 
